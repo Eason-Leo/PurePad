@@ -1,0 +1,18 @@
+# Swift Package Manager & Xcode build artifacts
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+
+# Build output bundles & disk images (distribute via GitHub Releases)
+dist/
+
+# macOS Finder & system metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Local temporary design reference images
+Gemini_Generated_Image_*.jpeg
