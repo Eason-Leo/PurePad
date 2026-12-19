@@ -121,6 +121,46 @@ final class ScreenshotToolbarView: NSView {
         layoutBars()
     }
 
+    /// Positions the toolbar horizontally centered at the bottom edge (default) or top safe area
+    /// for Fullscreen 95% Canvas Mode, supporting smooth animated dodging so all four canvas edges
+    /// can be annotated without obstruction.
+    func positionForFullscreen(
+        dockedAtTop: Bool,
+        in containerBounds: CGRect,
+        topSafeInset: CGFloat,
+        animated: Bool
+    ) {
+        let size = requiredSize()
+        let horizontalMargin: CGFloat = 12.0
+        let x = max(
+            containerBounds.minX + horizontalMargin,
+            min(floor(containerBounds.midX - size.width * 0.5), containerBounds.maxX - size.width - horizontalMargin)
+        )
+
+        let y: CGFloat
+        if dockedAtTop {
+            let topMargin = max(topSafeInset, 14.0) + 10.0
+            y = max(containerBounds.minY + 14.0, floor(containerBounds.maxY - topMargin - size.height))
+            styleBarBelowMain = true
+        } else {
+            y = containerBounds.minY + 14.0
+            styleBarBelowMain = false
+        }
+
+        let targetFrame = CGRect(x: floor(x), y: floor(y), width: ceil(size.width), height: ceil(size.height))
+        if animated {
+            layoutBars()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                self.animator().frame = targetFrame
+            }
+        } else {
+            frame = targetFrame
+            layoutBars()
+        }
+    }
+
     func setStyleBarBelowMain(_ below: Bool) {
         styleBarBelowMain = below
         layoutBars()

@@ -414,6 +414,13 @@ final class FolderOverlayView: NSView, NSTextFieldDelegate {
         CATransaction.commit()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            invalidateDisplayLink()
+        }
+    }
+
     func dismiss(toIconRect iconRect: CGRect?, completion: @escaping @MainActor () -> Void) {
         guard !isDismissing else { return }
         isDismissing = true
@@ -439,6 +446,7 @@ final class FolderOverlayView: NSView, NSTextFieldDelegate {
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
             Task { @MainActor in
+                self?.clearFolderLayersAfterClose()
                 self?.isHidden = true
                 self?.folder = nil
                 self?.isDismissing = false
@@ -569,6 +577,18 @@ final class FolderOverlayView: NSView, NSTextFieldDelegate {
         titleField.frame = CGRect(x: 20, y: 8, width: titleW - 40, height: titleH - 14)
 
         pageIndicatorView.frame = CGRect(x: 0, y: 14, width: panelW, height: 28)
+    }
+
+    private func clearFolderLayersAfterClose() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in pageLayers {
+            layer.removeFromSuperlayer()
+        }
+        pageLayers.removeAll()
+        tileLayersByPage.removeAll()
+        tileLookup.removeAll()
+        CATransaction.commit()
     }
 
     private func rebuildFolderGridLayers() {
@@ -959,6 +979,7 @@ final class FolderOverlayView: NSView, NSTextFieldDelegate {
         if isForwardingExternalDrag {
             isForwardingExternalDrag = false
             onDragOutEnded?(windowPoint)
+            clearFolderLayersAfterClose()
             isHidden = true
             folder = nil
             return

@@ -2,11 +2,19 @@ import AppKit
 import QuartzCore
 
 /// Coordinates:
-/// - Fullscreen real-time `behindWindow` system blur + warm dark dimming veil (Dock stays visible below)
+/// - Fullscreen native Liquid Glass backdrop (with subtle pearl-gray anti-glare tint in Light Mode)
+///   or Classic macOS 15 cached Gaussian wallpaper / live `.fullScreenUI` backdrop (Dock stays visible below)
 /// - Automatic MacBook Notch vs External Display layout adaptation (search bar position/width + Dock avoidance)
-/// - 8x5 pure-CALayer grid with batched dark Liquid Glass folder tiles
-/// - Left & right circular `<` / `>` dark glass page buttons + minimalist frameless page dots
-/// - Dark Liquid Glass expanded folder overlay
+/// - 8x5 pure-CALayer grid with batched Liquid Glass folder tiles and expanded folder overlay
+private final class LaunchpadRootView: NSView {
+    var onEffectiveAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
+    }
+}
+
 @MainActor
 final class LaunchpadViewController: NSViewController {
     var onLaunchApp: ((AppItem) -> Void)?
@@ -15,8 +23,12 @@ final class LaunchpadViewController: NSViewController {
 
     var onRefreshAppsRequested: (() -> Void)?
     var onRevealLayoutFileRequested: (() -> Void)?
-    var onResetLayoutRequested: (() -> Void)?
     var onSelectAppearanceModeRequested: ((AppearanceMode) -> Void)?
+    var onHideAppsRequested: (([AppItem]) -> Void)?
+    var onRestoreHiddenAppRequested: ((AppItem) -> Void)?
+    var onRestoreAllHiddenAppsRequested: (() -> Void)?
+    var hiddenAppsProvider: (() -> [AppItem])?
+    var onDockDragStateChanged: ((Bool) -> Void)?
     var onOpenSettingsRequested: (() -> Void)?
     var onQuitAppRequested: (() -> Void)?
 
@@ -77,8 +89,10 @@ final class LaunchpadViewController: NSViewController {
     private let contentHostView = NSView()
     private let gridView: LaunchpadGridView
     private let searchBarView = SearchBarView()
+    private let batchBannerView = BatchSelectionBannerView()
     private let pageIndicatorView = PageIndicatorView()
     private let folderOverlayView: FolderOverlayView
+    private var hiddenAppsOverlayView: HiddenAppsOverlayView?
 
     private nonisolated(unsafe) var keyMonitor: Any?
 
@@ -101,8 +115,11 @@ final class LaunchpadViewController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900))
+        let root = LaunchpadRootView(frame: NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900))
         root.wantsLayer = true
+        root.onEffectiveAppearanceChanged = { [weak self] in
+            self?.updateBackgroundGlassTint()
+        }
         self.view = root
     }
 
@@ -145,7 +162,8 @@ final class LaunchpadViewController: NSViewController {
         classicDimmingLayer.actions = ["frame": NSNull(), "bounds": NSNull(), "position": NSNull()]
         classicBackgroundView.layer?.addSublayer(classicDimmingLayer)
 
-        // 1B. Fullscreen pure native NSGlassEffectView (style = .regular, cornerRadius = 0, tintColor = nil)
+        // 1B. Fullscreen native NSGlassEffectView (style = .regular, cornerRadius = 0)
+        // Dark Mode stays tintColor = nil; Light Mode applies a subtle cool pearl-gray anti-glare tint.
         backgroundGlassView.wantsLayer = true
         backgroundGlassView.style = .regular
         backgroundGlassView.cornerRadius = 0
@@ -170,6 +188,7 @@ final class LaunchpadViewController: NSViewController {
         contentHostView.addSubview(gridView)
 
         contentHostView.addSubview(searchBarView)
+        contentHostView.addSubview(batchBannerView)
         contentHostView.addSubview(pageIndicatorView)
 
         // 3. Expanded folder overlay (Liquid Glass or Classic Sequoia frosted panel)
@@ -199,6 +218,18 @@ final class LaunchpadViewController: NSViewController {
         gridView.onPageStateChanged = { [weak self] _, pageCount, progress in
             guard let self else { return }
             self.pageIndicatorView.update(pageCount: pageCount, progress: progress)
+        }
+        gridView.onHideAppsRequested = { [weak self] apps in
+            self?.onHideAppsRequested?(apps)
+        }
+        gridView.onMultiSelectStateChanged = { [weak self] isActive, count in
+            self?.batchBannerView.update(visible: isActive, selectedCount: count, animated: true)
+        }
+        gridView.onDockDragStateChanged = { [weak self] active in
+            self?.onDockDragStateChanged?(active)
+        }
+        batchBannerView.onDoneClicked = { [weak self] in
+            self?.gridView.exitMultiSelectMode(animated: true)
         }
 
         folderOverlayView.onLaunchApp = { [weak self] app in
@@ -247,7 +278,7 @@ final class LaunchpadViewController: NSViewController {
             self.onLaunchApp?(app)
         }
         searchBarView.onEscapePressed = { [weak self] in
-            self?.onDismissRequested?()
+            self?.handleEscapeAction()
         }
         searchBarView.onNavigateLeft = { [weak self] in
             self?.gridView.goToPreviousPage()
@@ -261,11 +292,35 @@ final class LaunchpadViewController: NSViewController {
         searchBarView.onRevealLayoutFile = { [weak self] in
             self?.onRevealLayoutFileRequested?()
         }
-        searchBarView.onResetLayout = { [weak self] in
-            self?.onResetLayoutRequested?()
-        }
         searchBarView.onSelectAppearanceMode = { [weak self] mode in
             self?.onSelectAppearanceModeRequested?(mode)
+        }
+        searchBarView.onToggleBatchSelectionMode = { [weak self] in
+            guard let self else { return }
+            if self.gridView.isMultiSelecting {
+                self.gridView.exitMultiSelectMode(animated: true)
+            } else {
+                if self.hiddenAppsOverlayView != nil {
+                    self.closeHiddenAppsOverlay(animated: false)
+                }
+                if self.openFolderID != nil {
+                    self.closeOpenFolder(animated: false)
+                }
+                if !self.searchBarView.query.isEmpty {
+                    self.searchBarView.clearSearch(notify: true)
+                }
+                self.searchBarView.blur()
+                self.gridView.enterBatchSelectionMode()
+            }
+        }
+        searchBarView.isBatchSelectionModeProvider = { [weak self] in
+            self?.gridView.isMultiSelecting ?? false
+        }
+        searchBarView.hiddenAppsCountProvider = { [weak self] in
+            self?.hiddenAppsProvider?().count ?? 0
+        }
+        searchBarView.onOpenHiddenAppsOverlay = { [weak self] in
+            self?.presentHiddenAppsOverlay()
         }
         searchBarView.onOpenSettings = { [weak self] in
             self?.onOpenSettingsRequested?()
@@ -283,6 +338,10 @@ final class LaunchpadViewController: NSViewController {
         currentAppearanceMode = mode
         searchBarView.currentAppearanceMode = mode
         applyAppearanceVisualHierarchy()
+    }
+
+    func refreshEffectiveAppearance() {
+        updateBackgroundGlassTint()
     }
 
     func setClassicWallpaperImage(_ image: CGImage?) {
@@ -303,6 +362,36 @@ final class LaunchpadViewController: NSViewController {
             classicLiveBlurView.state = currentAppearanceMode.isClassicSequoia ? .active : .inactive
         }
         CATransaction.commit()
+    }
+
+    private func isEffectiveAppearanceDark() -> Bool {
+        switch currentAppearanceMode {
+        case .light:
+            return false
+        case .dark:
+            return true
+        case .system:
+            let effective = view.window?.effectiveAppearance ?? NSApp.effectiveAppearance
+            return effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        case .classicSequoia:
+            return true
+        }
+    }
+
+    private func updateBackgroundGlassTint() {
+        guard isViewLoaded else { return }
+        guard !currentAppearanceMode.isClassicSequoia else {
+            backgroundGlassView.tintColor = nil
+            return
+        }
+        if isEffectiveAppearanceDark() {
+            // Dark Mode: keep pure native Liquid Glass unchanged
+            backgroundGlassView.tintColor = nil
+        } else {
+            // Light Mode: subtle cool pearl-gray anti-glare tint to prevent harsh white overexposure
+            // over bright white web pages while preserving translucency over colorful wallpapers
+            backgroundGlassView.tintColor = NSColor(srgbRed: 0.44, green: 0.46, blue: 0.50, alpha: 0.12)
+        }
     }
 
     private func applyAppearanceVisualHierarchy() {
@@ -331,9 +420,12 @@ final class LaunchpadViewController: NSViewController {
             backgroundGlassView.layer?.opacity = 1.0
         }
 
+        updateBackgroundGlassTint()
         gridView.setClassicStyle(isClassic)
+        batchBannerView.setClassicStyle(isClassic)
         pageIndicatorView.setClassicStyle(isClassic)
         folderOverlayView.setClassicStyle(isClassic)
+        hiddenAppsOverlayView?.setClassicStyle(isClassic)
     }
 
     private var activeBackgroundLayer: CALayer? {
@@ -425,14 +517,83 @@ final class LaunchpadViewController: NSViewController {
             gridTopInset = floor(topOffset + searchHeight + 22.0)
         }
 
-        // 4. Update 8x5 Grid safe insets
+        // 3B. Compact floating Batch Selection capsule centered right below top search bar (or top-center on notch)
+        let bannerW: CGFloat = 236.0
+        let bannerH: CGFloat = 34.0
+        let bannerX = floor((w - bannerW) * 0.5)
+        let bannerY: CGFloat = ctx.hasNotch
+            ? searchBarView.frame.minY + floor((searchHeight - bannerH) * 0.5)
+            : floor(searchBarView.frame.minY - bannerH - 8.0)
+        batchBannerView.frame = CGRect(x: bannerX, y: bannerY, width: bannerW, height: bannerH)
+
+        // 4. Update 8x5 Grid safe insets & bottom Dock zone height for drag-to-Dock handoff
+        gridView.setBottomDockHeight(ctx.dockBottom)
         gridView.setGridInsets(top: gridTopInset, bottom: gridBottomInset, left: leftInset, right: rightInset)
 
-        if openFolderID == nil {
+        if openFolderID == nil && hiddenAppsOverlayView == nil {
             centerAnchorPoint(of: gridView.layer, in: contentHostView.bounds)
         }
         if !folderOverlayView.isHidden {
             folderOverlayView.frame = contentHostView.bounds
+        }
+        if let hiddenOverlay = hiddenAppsOverlayView {
+            hiddenOverlay.frame = contentHostView.bounds
+        }
+    }
+
+    // MARK: - Hidden Apps Overlay Presentation
+
+    private func presentHiddenAppsOverlay() {
+        guard hiddenAppsOverlayView == nil else { return }
+        if openFolderID != nil {
+            closeOpenFolder(animated: false)
+        }
+        if gridView.isMultiSelecting {
+            gridView.exitMultiSelectMode(animated: false)
+        }
+        searchBarView.blur()
+
+        let apps = hiddenAppsProvider?() ?? []
+        let overlay = HiddenAppsOverlayView(
+            iconCache: iconCache,
+            apps: apps,
+            isClassicStyle: currentAppearanceMode.isClassicSequoia,
+            frame: contentHostView.bounds
+        )
+        overlay.autoresizingMask = [.width, .height]
+        overlay.onRestoreApp = { [weak self] app in
+            guard let self else { return }
+            self.onRestoreHiddenAppRequested?(app)
+            self.hiddenAppsOverlayView?.updateApps(self.hiddenAppsProvider?() ?? [])
+        }
+        overlay.onRestoreAllApps = { [weak self] in
+            guard let self else { return }
+            self.onRestoreAllHiddenAppsRequested?()
+            self.hiddenAppsOverlayView?.updateApps(self.hiddenAppsProvider?() ?? [])
+        }
+        overlay.onRequestClose = { [weak self] in
+            self?.closeHiddenAppsOverlay(animated: true)
+        }
+
+        contentHostView.addSubview(overlay)
+        hiddenAppsOverlayView = overlay
+        setChromeDimmedForFolder(true, animated: true)
+        overlay.animateIn()
+    }
+
+    private func closeHiddenAppsOverlay(animated: Bool) {
+        guard let overlay = hiddenAppsOverlayView else { return }
+        hiddenAppsOverlayView = nil
+        setChromeDimmedForFolder(false, animated: animated)
+
+        if animated {
+            overlay.animateOut {
+                overlay.releaseResources()
+                overlay.removeFromSuperview()
+            }
+        } else {
+            overlay.releaseResources()
+            overlay.removeFromSuperview()
         }
     }
 
@@ -521,15 +682,43 @@ final class LaunchpadViewController: NSViewController {
         }
     }
 
+    func setSearchableApps(_ apps: [AppItem]) {
+        gridView.setSearchableApps(apps)
+    }
+
+    func handleEscapeAction() {
+        if hiddenAppsOverlayView != nil {
+            closeHiddenAppsOverlay(animated: true)
+            return
+        }
+        if openFolderID != nil {
+            closeOpenFolder(animated: true)
+            return
+        }
+        if gridView.isMultiSelecting {
+            gridView.exitMultiSelectMode(animated: true)
+            return
+        }
+        if !searchBarView.query.isEmpty {
+            searchBarView.clearSearch(notify: true)
+            return
+        }
+        onDismissRequested?()
+    }
+
     func refreshIcons() {
         gridView.refreshCachedIcons()
     }
 
     func resetTransientStateAfterHide() {
+        if hiddenAppsOverlayView != nil {
+            closeHiddenAppsOverlay(animated: false)
+        }
         if openFolderID != nil {
             closeOpenFolder(animated: false)
         }
         folderOverlayView.invalidateDisplayLink()
+        batchBannerView.update(visible: false, selectedCount: 0, animated: false)
         gridView.stopAnimations()
         classicLiveBlurView.state = .inactive
         searchBarView.blur()
@@ -544,6 +733,7 @@ final class LaunchpadViewController: NSViewController {
         if currentAppearanceMode.isClassicSequoia && !hasCustomClassicWallpaper {
             classicLiveBlurView.state = .active
         }
+        updateBackgroundGlassTint()
         view.layoutSubtreeIfNeeded()
         centerAnchorPoint(of: contentHostView.layer, in: contentHostView.bounds)
 
@@ -679,6 +869,14 @@ final class LaunchpadViewController: NSViewController {
             return event
         }
 
+        if hiddenAppsOverlayView != nil {
+            if event.keyCode == 53 {
+                closeHiddenAppsOverlay(animated: true)
+                return nil
+            }
+            return event
+        }
+
         if openFolderID != nil {
             if folderOverlayView.isEditingTitle {
                 return event
@@ -702,11 +900,7 @@ final class LaunchpadViewController: NSViewController {
 
         switch event.keyCode {
         case 53:
-            if !searchBarView.query.isEmpty {
-                searchBarView.clearSearch(notify: true)
-            } else {
-                onDismissRequested?()
-            }
+            handleEscapeAction()
             return nil
 
         case 123:

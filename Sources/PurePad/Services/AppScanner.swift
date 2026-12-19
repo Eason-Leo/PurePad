@@ -206,13 +206,15 @@ final class AppDirectoryWatcher {
     }
 
     func stop() {
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
             self.stream = nil
+        }
+        queue.sync {
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
         }
     }
 

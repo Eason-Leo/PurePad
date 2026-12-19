@@ -9,6 +9,7 @@ import QuartzCore
 final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onFrameDidChange: ((CGRect) -> Void)?
 
     private(set) var annotationColor: AnnotationColor
     private(set) var sizeTier: AnnotationSizeTier
@@ -26,6 +27,11 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
     /// Exact top-left anchor in logical (unzoomed) annotation coordinates matching `AnnotationRenderer.drawTextAnnotation`.
     var logicalTopLeftAnchor: CGPoint {
         CGPoint(x: frame.minX / displayZoom, y: frame.maxY / displayZoom)
+    }
+
+    /// Top-left anchor directly in the parent overlay view's coordinate space (for parent-managed transforms like fullscreen 95% canvas).
+    var viewTopLeftAnchor: CGPoint {
+        CGPoint(x: frame.minX, y: frame.maxY)
     }
 
     init(
@@ -153,8 +159,14 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
         // Keep top edge pinned so growing to line 2 expands cleanly downward while line 1 stays fixed
         let topY = frame.maxY
         let newY = max(constrainBounds.minY + 2, topY - newH)
-        frame = CGRect(x: frame.minX, y: newY, width: newW, height: max(singleLineH + padY * 2, topY - newY))
-        layoutSubcomponents()
+        let newFrame = CGRect(x: frame.minX, y: newY, width: newW, height: max(singleLineH + padY * 2, topY - newY))
+        if newFrame != frame {
+            frame = newFrame
+            layoutSubcomponents()
+            onFrameDidChange?(newFrame)
+        } else {
+            layoutSubcomponents()
+        }
     }
 }
 

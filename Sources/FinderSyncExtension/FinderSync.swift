@@ -6,8 +6,6 @@ import os
 @objc(FinderSync)
 final class FinderSync: FIFinderSync, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.purepad.app.FinderSync", category: "FinderSync")
-    private let lock = NSLock()
-    private var config: FinderMenuConfig = FinderMenuConfig.load()
 
     override init() {
         super.init()
@@ -31,8 +29,9 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
 
     private func reloadConfigAndSyncDirectories() {
         let loaded = FinderMenuConfig.load()
-        lock.withLock {
-            config = loaded
+        guard loaded.isEnabled else {
+            FIFinderSyncController.default().directoryURLs = []
+            return
         }
         let urls = loaded.monitoredDirectories
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -45,12 +44,12 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu {
         let currentConfig = FinderMenuConfig.load()
-        lock.withLock {
-            config = currentConfig
-        }
 
         let menu = NSMenu(title: "")
         menu.autoenablesItems = false
+        guard currentConfig.isEnabled else {
+            return menu
+        }
 
         switch menuKind {
         case .contextualMenuForContainer, .toolbarItemMenu:
@@ -186,8 +185,9 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
     // MARK: - File Creation
 
     private nonisolated func createNewFile(ofKind kind: NewFileTemplateKind) {
-        guard let targetDir = FIFinderSyncController.default().targetedURL() else {
-            logger.error("createNewFile(\(kind.rawValue)): targetedURL is nil")
+        guard let targetDir = FIFinderSyncController.default().targetedURL(),
+              targetDir.isFileURL else {
+            logger.error("createNewFile(\(kind.rawValue)): targetedURL is nil or non-file URL")
             return
         }
 
@@ -198,29 +198,59 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
             }
         }
 
-        let destinationURL = uniqueDestinationURL(
-            in: targetDir,
-            baseName: kind.defaultBaseName,
-            fileExtension: kind.fileExtension
-        )
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: targetDir.path, isDirectory: &isDir), isDir.boolValue else {
+            logger.error("createNewFile(\(kind.rawValue)): target directory does not exist")
+            return
+        }
+        if let volumeValues = try? targetDir.resourceValues(forKeys: [.volumeIsReadOnlyKey]),
+           volumeValues.volumeIsReadOnly == true {
+            logger.error("createNewFile(\(kind.rawValue)): target volume is read-only")
+            return
+        }
+        guard fm.isWritableFile(atPath: targetDir.path) else {
+            logger.error("createNewFile(\(kind.rawValue)): target directory is not writable")
+            return
+        }
 
-        do {
-            if let templateName = kind.templateResourceName {
-                let bundle = Bundle(for: FinderSync.self)
-                guard let templateURL = bundle.url(
-                    forResource: templateName,
-                    withExtension: kind.fileExtension,
-                    subdirectory: "Templates"
-                ) else {
-                    logger.error("Missing OOXML template: \(templateName).\(kind.fileExtension)")
-                    return
-                }
-                try FileManager.default.copyItem(at: templateURL, to: destinationURL)
-            } else {
-                try Data().write(to: destinationURL, options: .withoutOverwriting)
+        let templateURL: URL?
+        if let templateName = kind.templateResourceName {
+            let bundle = Bundle(for: FinderSync.self)
+            guard let resolvedTemplate = bundle.url(
+                forResource: templateName,
+                withExtension: kind.fileExtension,
+                subdirectory: "Templates"
+            ) else {
+                logger.error("Missing OOXML template: \(templateName).\(kind.fileExtension)")
+                return
             }
-        } catch {
-            logger.error("Failed to create \(destinationURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            templateURL = resolvedTemplate
+        } else {
+            templateURL = nil
+        }
+
+        // Bounded retry handles concurrent TOCTOU name collisions while strictly refusing to overwrite existing files
+        for _ in 0..<5 {
+            let destinationURL = uniqueDestinationURL(
+                in: targetDir,
+                baseName: kind.defaultBaseName,
+                fileExtension: kind.fileExtension
+            )
+            do {
+                if let templateURL {
+                    try fm.copyItem(at: templateURL, to: destinationURL)
+                    try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destinationURL.path)
+                } else {
+                    try Data().write(to: destinationURL, options: .withoutOverwriting)
+                }
+                return
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                continue
+            } catch {
+                logger.error("Failed to create \(kind.rawValue) file: \(error.localizedDescription, privacy: .public)")
+                return
+            }
         }
     }
 
@@ -241,7 +271,8 @@ final class FinderSync: FIFinderSync, @unchecked Sendable {
             counter += 1
         }
 
-        let fallback = "\(baseName) \(Int(Date().timeIntervalSince1970)).\(fileExtension)"
+        let shortUUID = String(UUID().uuidString.prefix(8))
+        let fallback = "\(baseName) \(shortUUID).\(fileExtension)"
         return directory.appendingPathComponent(fallback, isDirectory: false)
     }
 }

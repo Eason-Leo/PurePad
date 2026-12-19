@@ -27,7 +27,8 @@ let package = Package(
                 .linkedFramework("FinderSync"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("Vision")
+                .linkedFramework("Vision"),
+                .linkedFramework("ServiceManagement")
             ]
         )
     ]

@@ -69,6 +69,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
     public static let extensionBundleIdentifier = "com.purepad.app.FinderSync"
     public static let didChangeNotification = Notification.Name("com.purepad.app.finderMenuConfigChanged")
 
+    public var isEnabled: Bool
     public var enableTxt: Bool
     public var enableDocx: Bool
     public var enableXlsx: Bool
@@ -79,6 +80,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
     public var monitoredDirectories: [String]
 
     public init(
+        isEnabled: Bool = false,
         enableTxt: Bool = true,
         enableDocx: Bool = true,
         enableXlsx: Bool = true,
@@ -88,6 +90,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         flattenNewFileMenu: Bool = false,
         monitoredDirectories: [String] = FinderMenuConfig.defaultMonitoredDirectories()
     ) {
+        self.isEnabled = isEnabled
         self.enableTxt = enableTxt
         self.enableDocx = enableDocx
         self.enableXlsx = enableXlsx
@@ -100,6 +103,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
         self.enableTxt = try container.decodeIfPresent(Bool.self, forKey: .enableTxt) ?? true
         self.enableDocx = try container.decodeIfPresent(Bool.self, forKey: .enableDocx) ?? true
         self.enableXlsx = try container.decodeIfPresent(Bool.self, forKey: .enableXlsx) ?? true

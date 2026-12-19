@@ -11,7 +11,8 @@ final class ScreenshotOverlayView: NSView {
             compositedImage: CGImage,
             localAnnotations: [AnnotationItem],
             screenRect: CGRect,
-            scale: CGFloat
+            scale: CGFloat,
+            initialZoom: CGFloat
         )
         case copyOnly(image: CGImage, scale: CGFloat)
         case savePNG(image: CGImage, scale: CGFloat)
@@ -19,13 +20,17 @@ final class ScreenshotOverlayView: NSView {
     }
 
     var onActivateDisplay: (() -> Void)?
+    var onCaptureModeChanged: ((ScreenshotCaptureMode) -> Void)?
     var onRequestOCR: ((CGImage, CGRect) -> Void)?
     var onFinish: ((FinishAction) -> Void)?
 
     private var snapshot: CapturedDisplaySnapshot?
     private let displayFrame: CGRect
+    private let topSafeInset: CGFloat
     private let displayScale: CGFloat
+    private var cachedWindowRects: [CGRect]
     private var mosaicCache: MosaicImageCache?
+    private let modeBarView = ScreenshotCaptureModeBarView()
     private let toolbarView = ScreenshotToolbarView()
 
     // Selection state
@@ -46,8 +51,28 @@ final class ScreenshotOverlayView: NSView {
     }
 
     private var mode: Mode = .idle
+    private var captureMode: ScreenshotCaptureMode = .region
+    private var hoveredWindowRect: CGRect?
+    private var pendingClickWindowRect: CGRect?
     private var selectionRect: CGRect = .zero
     private var activeDrag: ActiveDrag = .none
+
+    // Fullscreen capture feedback: brief shutter flash + 95% centered floating preview canvas + smart toolbar dodge
+    private enum FullscreenToolbarDock {
+        case bottom
+        case top
+    }
+    private var isFullscreenCanvasMode: Bool = false
+    private var fullscreenToolbarDock: FullscreenToolbarDock = .bottom
+    private var lastToolbarDodgeTime: CFTimeInterval = 0
+    private var canvasVisualScale: CGFloat = 1.0
+    private var canvasAnimStartTime: CFTimeInterval = 0
+    private var canvasAnimDisplayLink: CADisplayLink?
+    private let shutterFlashLayer = CALayer()
+    private static let fullscreenTargetScale: CGFloat = 0.95
+    private static let fullscreenScaleDuration: CFTimeInterval = 0.16
+    private static let toolbarDodgePadding: CGFloat = 24.0
+    private static let toolbarDodgeCooldown: CFTimeInterval = 0.26
 
     // Annotation state
     private var activeTool: AnnotationTool?
@@ -66,40 +91,102 @@ final class ScreenshotOverlayView: NSView {
     init(snapshot: CapturedDisplaySnapshot) {
         self.snapshot = snapshot
         self.displayFrame = snapshot.frame
+        self.topSafeInset = snapshot.topSafeInset
         self.displayScale = snapshot.scale
+        self.cachedWindowRects = snapshot.visibleWindowRects
         self.mosaicCache = MosaicImageCache(baseImage: snapshot.image, scale: snapshot.scale)
         super.init(frame: CGRect(origin: .zero, size: snapshot.frame.size))
         wantsLayer = true
+        setupModeBar()
         setupToolbar()
+        setupShutterFlashLayer()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopCanvasScaleAnimation()
+        }
+    }
+
     func cleanupResources() {
+        stopCanvasScaleAnimation()
+        shutterFlashLayer.removeAllAnimations()
+        shutterFlashLayer.isHidden = true
         dismissTextEditor(commit: false)
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
         mosaicCache?.clear()
         mosaicCache = nil
         snapshot = nil
+        cachedWindowRects.removeAll()
+        hoveredWindowRect = nil
+        pendingClickWindowRect = nil
+        isFullscreenCanvasMode = false
+        fullscreenToolbarDock = .bottom
+        lastToolbarDodgeTime = 0
+        canvasVisualScale = 1.0
         annotations.removeAll()
         undoSnapshots.removeAll()
         redoStack.removeAll()
         inProgressAnnotation = nil
+        onActivateDisplay = nil
+        onCaptureModeChanged = nil
+        onRequestOCR = nil
+        onFinish = nil
     }
 
     /// Resets this display back to clean idle veil when the user starts selecting on another monitor.
     func clearSelectionFromOtherDisplay() {
+        stopCanvasScaleAnimation()
         dismissTextEditor(commit: false)
         mode = .idle
+        isFullscreenCanvasMode = false
+        fullscreenToolbarDock = .bottom
+        lastToolbarDodgeTime = 0
+        canvasVisualScale = 1.0
         selectionRect = .zero
+        hoveredWindowRect = nil
+        pendingClickWindowRect = nil
         activeDrag = .none
+        activeTool = nil
+        toolbarView.setActiveTool(nil)
+        toolbarView.updateUndoRedo(canUndo: false, canRedo: false)
         inProgressAnnotation = nil
         annotations.removeAll()
         undoSnapshots.removeAll()
         redoStack.removeAll()
         toolbarView.isHidden = true
+        modeBarView.isHidden = false
         needsDisplay = true
+    }
+
+    func setCaptureMode(_ newMode: ScreenshotCaptureMode) {
+        captureMode = newMode
+        modeBarView.setMode(newMode)
+        if case .idle = mode {
+            updateHoverForCurrentMouse()
+        }
+    }
+
+    func updateHoverForCurrentMouse() {
+        guard case .idle = mode, let window else { return }
+        let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(pt) else {
+            if hoveredWindowRect != nil {
+                hoveredWindowRect = nil
+                needsDisplay = true
+            }
+            return
+        }
+        updateHoveredWindow(at: pt)
+        updateCursor(at: pt)
     }
 
     var hasActiveSelection: Bool {
@@ -108,6 +195,153 @@ final class ScreenshotOverlayView: NSView {
 
     var isEditingText: Bool {
         activeTextEditor != nil
+    }
+
+    private func setupModeBar() {
+        let barSize = ScreenshotCaptureModeBarView.barSize
+        let barX = floor((bounds.width - barSize.width) * 0.5)
+        let barY = floor(bounds.height - max(topSafeInset, 24.0) - barSize.height - 14.0)
+        modeBarView.frame = CGRect(x: barX, y: max(16.0, barY), width: barSize.width, height: barSize.height)
+        modeBarView.onSelectMode = { [weak self] newMode in
+            guard let self else { return }
+            self.captureMode = newMode
+            self.onCaptureModeChanged?(newMode)
+            self.updateHoverForCurrentMouse()
+        }
+        modeBarView.onSelectFullscreen = { [weak self] in
+            self?.selectFullscreen()
+        }
+        addSubview(modeBarView)
+    }
+
+    private func selectFullscreen() {
+        onActivateDisplay?()
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
+        isFullscreenCanvasMode = true
+        fullscreenToolbarDock = .bottom
+        lastToolbarDodgeTime = 0
+        canvasVisualScale = 1.0
+        enterEditingMode(with: bounds)
+        playShutterFlash()
+        startCanvasScaleAnimation()
+    }
+
+    private func setupShutterFlashLayer() {
+        shutterFlashLayer.backgroundColor = NSColor.white.cgColor
+        shutterFlashLayer.opacity = 0.0
+        shutterFlashLayer.isHidden = true
+        shutterFlashLayer.zPosition = 900
+        shutterFlashLayer.frame = bounds
+        shutterFlashLayer.actions = ["opacity": NSNull(), "frame": NSNull(), "hidden": NSNull()]
+        layer?.addSublayer(shutterFlashLayer)
+    }
+
+    private func playShutterFlash() {
+        shutterFlashLayer.removeAllAnimations()
+        shutterFlashLayer.frame = bounds
+        shutterFlashLayer.isHidden = false
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            Task { @MainActor in
+                self?.shutterFlashLayer.isHidden = true
+            }
+        }
+        let flash = CABasicAnimation(keyPath: "opacity")
+        flash.fromValue = Float(0.46)
+        flash.toValue = Float(0.0)
+        flash.duration = 0.12
+        flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        shutterFlashLayer.opacity = 0.0
+        shutterFlashLayer.add(flash, forKey: "fullscreenShutterFlash")
+        CATransaction.commit()
+    }
+
+    private func startCanvasScaleAnimation() {
+        stopCanvasScaleAnimation()
+        canvasAnimStartTime = CACurrentMediaTime()
+        let link = self.displayLink(target: self, selector: #selector(stepCanvasScaleAnimation(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        canvasAnimDisplayLink = link
+    }
+
+    private func stopCanvasScaleAnimation() {
+        canvasAnimDisplayLink?.invalidate()
+        canvasAnimDisplayLink = nil
+    }
+
+    @objc private func stepCanvasScaleAnimation(_ link: CADisplayLink) {
+        let elapsed = CACurrentMediaTime() - canvasAnimStartTime
+        let progress = min(1.0, max(0.0, elapsed / Self.fullscreenScaleDuration))
+        let eased = 1.0 - pow(1.0 - progress, 3.0)
+        canvasVisualScale = 1.0 + (Self.fullscreenTargetScale - 1.0) * CGFloat(eased)
+        repositionToolbar()
+        needsDisplay = true
+        if progress >= 1.0 {
+            canvasVisualScale = Self.fullscreenTargetScale
+            stopCanvasScaleAnimation()
+            repositionToolbar()
+            needsDisplay = true
+        }
+    }
+
+    private var activeVisualSelectionRect: CGRect {
+        isFullscreenCanvasMode ? imageToViewRect(bounds) : selectionRect
+    }
+
+    private func viewToImagePoint(_ pt: CGPoint) -> CGPoint {
+        guard isFullscreenCanvasMode else { return pt }
+        let s = max(0.1, canvasVisualScale)
+        let ox = bounds.midX - bounds.width * s * 0.5
+        let oy = bounds.midY - bounds.height * s * 0.5
+        return CGPoint(x: (pt.x - ox) / s, y: (pt.y - oy) / s)
+    }
+
+    private func imageToViewRect(_ rect: CGRect) -> CGRect {
+        guard isFullscreenCanvasMode else { return rect }
+        let s = canvasVisualScale
+        let ox = bounds.midX - bounds.width * s * 0.5
+        let oy = bounds.midY - bounds.height * s * 0.5
+        return CGRect(
+            x: ox + rect.minX * s,
+            y: oy + rect.minY * s,
+            width: rect.width * s,
+            height: rect.height * s
+        )
+    }
+
+    private func enterEditingMode(with rect: CGRect) {
+        selectionRect = CGRect(
+            x: floor(max(bounds.minX, rect.minX)),
+            y: floor(max(bounds.minY, rect.minY)),
+            width: ceil(min(bounds.maxX, rect.maxX) - max(bounds.minX, rect.minX)),
+            height: ceil(min(bounds.maxY, rect.maxY) - max(bounds.minY, rect.minY))
+        )
+        hoveredWindowRect = nil
+        pendingClickWindowRect = nil
+        mode = .editing
+        modeBarView.isHidden = true
+        toolbarView.isHidden = false
+        repositionToolbar()
+        needsDisplay = true
+        updateCursorForCurrentMouse()
+    }
+
+    private func hitTestWindow(at pt: CGPoint) -> CGRect? {
+        if !modeBarView.isHidden && modeBarView.frame.contains(pt) {
+            return nil
+        }
+        return cachedWindowRects.first(where: { $0.contains(pt) })
+    }
+
+    private func updateHoveredWindow(at pt: CGPoint) {
+        let next = hitTestWindow(at: pt)
+        if next != hoveredWindowRect {
+            hoveredWindowRect = next
+            needsDisplay = true
+        }
     }
 
     private func setupToolbar() {
@@ -155,7 +389,17 @@ final class ScreenshotOverlayView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        if case .idle = mode {
+            updateHoveredWindow(at: pt)
+        }
         updateCursor(at: pt)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if case .idle = mode, hoveredWindowRect != nil {
+            hoveredWindowRect = nil
+            needsDisplay = true
+        }
     }
 
     private func updateCursorForCurrentMouse() {
@@ -165,6 +409,10 @@ final class ScreenshotOverlayView: NSView {
     }
 
     private func updateCursor(at pt: CGPoint) {
+        if !modeBarView.isHidden && modeBarView.frame.contains(pt) {
+            NSCursor.arrow.set()
+            return
+        }
         if !toolbarView.isHidden && toolbarView.frame.contains(pt) {
             NSCursor.arrow.set()
             return
@@ -174,21 +422,38 @@ final class ScreenshotOverlayView: NSView {
         }
 
         switch mode {
-        case .idle, .creatingSelection:
+        case .idle:
+            if captureMode == .window && hoveredWindowRect != nil {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+
+        case .creatingSelection:
             NSCursor.crosshair.set()
 
         case .editing:
-            if let handle = hitTestHandle(at: pt) {
+            let visualRect = activeVisualSelectionRect
+            let imgPt = viewToImagePoint(pt)
+            if !isFullscreenCanvasMode, let handle = hitTestHandle(at: pt) {
                 cursor(for: handle).set()
             } else if activeTool == nil {
-                if selectionRect.contains(pt) {
-                    NSCursor.openHand.set()
+                if visualRect.contains(pt) {
+                    if isFullscreenCanvasMode {
+                        if hitTestTextAnnotation(at: imgPt) != nil {
+                            NSCursor.openHand.set()
+                        } else {
+                            NSCursor.arrow.set()
+                        }
+                    } else {
+                        NSCursor.openHand.set()
+                    }
                 } else {
                     NSCursor.arrow.set()
                 }
-            } else if selectionRect.contains(pt) {
+            } else if visualRect.contains(pt) {
                 if activeTool == .text {
-                    if hitTestTextAnnotation(at: pt) != nil {
+                    if hitTestTextAnnotation(at: imgPt) != nil {
                         NSCursor.openHand.set()
                     } else {
                         NSCursor.iBeam.set()
@@ -220,6 +485,57 @@ final class ScreenshotOverlayView: NSView {
               let snapshot,
               let mosaicCache else { return }
 
+        // Fullscreen Canvas Mode: centered 95% floating canvas over a dark matte surround with crisp frame
+        if isFullscreenCanvasMode && hasActiveSelection {
+            let canvasRect = imageToViewRect(bounds)
+
+            // 1. Dark surround framing the 95% floating fullscreen canvas
+            ctx.saveGState()
+            ctx.setFillColor(NSColor(calibratedWhite: 0.08, alpha: 0.94).cgColor)
+            ctx.fill(bounds)
+            ctx.restoreGState()
+
+            // 2. Soft ambient elevation shadow behind the floating canvas
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 24, color: NSColor.black.withAlphaComponent(0.55).cgColor)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fill(canvasRect)
+            ctx.restoreGState()
+
+            // 3. Draw full-resolution Retina screenshot + annotations mapped cleanly via canvasVisualScale
+            ctx.saveGState()
+            ctx.clip(to: canvasRect)
+            ctx.translateBy(x: canvasRect.minX, y: canvasRect.minY)
+            ctx.scaleBy(x: canvasVisualScale, y: canvasVisualScale)
+            ctx.interpolationQuality = .high
+            ctx.draw(snapshot.image, in: bounds)
+            AnnotationRenderer.draw(
+                items: annotations,
+                in: ctx,
+                displayBounds: bounds,
+                mosaicCache: mosaicCache
+            )
+            if let current = inProgressAnnotation {
+                AnnotationRenderer.draw(
+                    item: current,
+                    in: ctx,
+                    displayBounds: bounds,
+                    mosaicCache: mosaicCache
+                )
+            }
+            ctx.restoreGState()
+
+            // 4. Crisp luminous border around the 95% canvas + Retina pixel size HUD
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.88).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.stroke(canvasRect)
+            ctx.restoreGState()
+
+            drawPixelSizeHUD(for: canvasRect, logicalSize: bounds.size, in: ctx)
+            return
+        }
+
         // 1. Frozen full-resolution Retina desktop image
         ctx.saveGState()
         ctx.interpolationQuality = .high
@@ -247,17 +563,39 @@ final class ScreenshotOverlayView: NSView {
             ctx.restoreGState()
         }
 
-        // 3. 42% dark dimming veil with 100%-bright even-odd cutout for selectionRect
+        // 3. 42% dark dimming veil with 100%-bright even-odd cutout for selectionRect (or hovered window)
+        let activeCutoutRect: CGRect? = hasActiveSelection ? selectionRect : hoveredWindowRect
         ctx.saveGState()
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.42).cgColor)
         ctx.addRect(bounds)
-        if hasActiveSelection {
-            ctx.addRect(selectionRect)
+        if let cutout = activeCutoutRect {
+            ctx.addRect(cutout)
         }
         ctx.fillPath(using: .evenOdd)
         ctx.restoreGState()
 
-        // 4. Selection crisp 1.5px luminous border, 8 handles, and top-left Retina pixel size pill
+        // 4A. Hovered window auto-snap contour preview while idle (before finalizing selection)
+        if !hasActiveSelection, let hoverRect = hoveredWindowRect {
+            let strokeRect = hoverRect.insetBy(dx: 1.0, dy: 1.0)
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.32).cgColor)
+            ctx.setLineWidth(5.0)
+            ctx.stroke(strokeRect)
+
+            ctx.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.96).cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.stroke(strokeRect)
+
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(0.75)
+            ctx.stroke(strokeRect.insetBy(dx: 1.25, dy: 1.25))
+            ctx.restoreGState()
+
+            drawPixelSizeHUD(for: hoverRect, in: ctx)
+            return
+        }
+
+        // 4B. Selection crisp 1.5px luminous border, 8 handles, and top-left Retina pixel size pill
         guard hasActiveSelection else { return }
 
         // Subtle dark outer hairline so the bright border pops even against pure white windows
@@ -278,7 +616,7 @@ final class ScreenshotOverlayView: NSView {
         }
 
         // Real-time Retina pixel dimension badge at top-left of selection
-        drawPixelSizeHUD(in: ctx)
+        drawPixelSizeHUD(for: selectionRect, in: ctx)
     }
 
     private func drawHandles(in ctx: CGContext) {
@@ -298,9 +636,10 @@ final class ScreenshotOverlayView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawPixelSizeHUD(in ctx: CGContext) {
-        let pixelW = max(1, Int(round(selectionRect.width * displayScale)))
-        let pixelH = max(1, Int(round(selectionRect.height * displayScale)))
+    private func drawPixelSizeHUD(for targetRect: CGRect, logicalSize: CGSize? = nil, in ctx: CGContext) {
+        let sizeForPixels = logicalSize ?? targetRect.size
+        let pixelW = max(1, Int(round(sizeForPixels.width * displayScale)))
+        let pixelH = max(1, Int(round(sizeForPixels.height * displayScale)))
         let text = "\(pixelW) × \(pixelH)"
 
         let attrs: [NSAttributedString.Key: Any] = [
@@ -311,11 +650,11 @@ final class ScreenshotOverlayView: NSView {
         let pillW = ceil(textSize.width + 16)
         let pillH: CGFloat = 22.0
 
-        let hudX = max(bounds.minX + 8, min(selectionRect.minX, bounds.maxX - pillW - 8))
-        let preferredY = selectionRect.maxY + 8
+        let hudX = max(bounds.minX + 8, min(targetRect.minX, bounds.maxX - pillW - 8))
+        let preferredY = targetRect.maxY + 8
         let hudY = (preferredY + pillH <= bounds.maxY - 6)
             ? preferredY
-            : max(bounds.minY + 8, selectionRect.maxY - pillH - 8)
+            : max(bounds.minY + 8, targetRect.maxY - pillH - 8)
 
         let pillRect = CGRect(x: floor(hudX), y: floor(hudY), width: pillW, height: pillH)
         let path = CGPath(roundedRect: pillRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
@@ -345,7 +684,10 @@ final class ScreenshotOverlayView: NSView {
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
 
-        // Ignore clicks meant for toolbar buttons
+        // Ignore clicks meant for mode capsule or toolbar buttons
+        if !modeBarView.isHidden && modeBarView.frame.contains(pt) {
+            return
+        }
         if !toolbarView.isHidden && toolbarView.frame.contains(pt) {
             return
         }
@@ -356,17 +698,19 @@ final class ScreenshotOverlayView: NSView {
                 return
             }
             commitTextEditorIfNeeded()
+            let visualRect = activeVisualSelectionRect
+            let imgPt = clampPoint(viewToImagePoint(pt), to: selectionRect)
             // If we were in text mode and clicked inside selection, immediately open a new text editor at the clicked spot
-            if activeTool == .text, selectionRect.contains(pt), hitTestHandle(at: pt) == nil {
-                if let textIndex = hitTestTextAnnotation(at: pt) {
+            if activeTool == .text, visualRect.contains(pt), (isFullscreenCanvasMode || hitTestHandle(at: pt) == nil) {
+                if let textIndex = hitTestTextAnnotation(at: imgPt) {
                     let item = annotations[textIndex]
                     activeDrag = .moveTextAnnotation(
                         index: textIndex,
-                        grabOffset: CGPoint(x: pt.x - item.startPoint.x, y: pt.y - item.startPoint.y)
+                        grabOffset: CGPoint(x: imgPt.x - item.startPoint.x, y: imgPt.y - item.startPoint.y)
                     )
                     return
                 }
-                beginTextEditor(at: pt)
+                beginTextEditor(atViewPoint: pt)
                 return
             }
             return
@@ -376,8 +720,10 @@ final class ScreenshotOverlayView: NSView {
         case .idle:
             onActivateDisplay?()
             window?.makeKeyAndOrderFront(nil)
+            window?.makeFirstResponder(self)
+            pendingClickWindowRect = hoveredWindowRect ?? hitTestWindow(at: pt)
             mode = .creatingSelection(anchor: pt)
-            selectionRect = CGRect(origin: pt, size: .zero)
+            selectionRect = .zero
             toolbarView.isHidden = true
             needsDisplay = true
 
@@ -385,23 +731,33 @@ final class ScreenshotOverlayView: NSView {
             break
 
         case .editing:
-            // 1. Always allow resizing via the 8 handles
-            if let handle = hitTestHandle(at: pt) {
+            let visualRect = activeVisualSelectionRect
+            let imgPt = clampPoint(viewToImagePoint(pt), to: selectionRect)
+
+            // 1. Allow resizing via the 8 handles (normal region/window selection)
+            if !isFullscreenCanvasMode, let handle = hitTestHandle(at: pt) {
                 activeDrag = .resizeSelection(handle: handle)
                 return
             }
 
-            // 2. Active annotation tool inside selection
-            if let tool = activeTool, selectionRect.contains(pt) {
+            // 2. Double-click inside selection/canvas (no active annotation tool & not editing text) -> copy & exit immediately
+            if event.clickCount == 2 && activeTool == nil && activeTextEditor == nil && visualRect.contains(pt) {
+                activeDrag = .none
+                finishWithCopyOnly()
+                return
+            }
+
+            // 3. Active annotation tool inside selection/canvas
+            if let tool = activeTool, visualRect.contains(pt) {
                 if tool == .text {
-                    if let textIndex = hitTestTextAnnotation(at: pt) {
+                    if let textIndex = hitTestTextAnnotation(at: imgPt) {
                         let item = annotations[textIndex]
                         activeDrag = .moveTextAnnotation(
                             index: textIndex,
-                            grabOffset: CGPoint(x: pt.x - item.startPoint.x, y: pt.y - item.startPoint.y)
+                            grabOffset: CGPoint(x: imgPt.x - item.startPoint.x, y: imgPt.y - item.startPoint.y)
                         )
                     } else {
-                        beginTextEditor(at: pt)
+                        beginTextEditor(atViewPoint: pt)
                     }
                     return
                 }
@@ -411,28 +767,74 @@ final class ScreenshotOverlayView: NSView {
                     tool: tool,
                     color: selectedColor,
                     sizeTier: selectedSizeTier,
-                    startPoint: pt,
-                    endPoint: pt,
-                    points: (tool == .freehand || tool == .mosaic) ? [pt] : []
+                    startPoint: imgPt,
+                    endPoint: imgPt,
+                    points: (tool == .freehand || tool == .mosaic) ? [imgPt] : []
                 )
+                dodgeFullscreenToolbarIfNeeded(forViewPoint: pt)
                 needsDisplay = true
                 return
             }
 
-            // 3. No tool selected -> drag committed text if clicking directly on text, else move selection box
-            if activeTool == nil && selectionRect.contains(pt) {
-                if let textIndex = hitTestTextAnnotation(at: pt) {
+            // 4. No tool selected -> drag committed text if clicking directly on text, else move selection box (region/window only)
+            if activeTool == nil && visualRect.contains(pt) {
+                if let textIndex = hitTestTextAnnotation(at: imgPt) {
                     let item = annotations[textIndex]
                     activeDrag = .moveTextAnnotation(
                         index: textIndex,
-                        grabOffset: CGPoint(x: pt.x - item.startPoint.x, y: pt.y - item.startPoint.y)
+                        grabOffset: CGPoint(x: imgPt.x - item.startPoint.x, y: imgPt.y - item.startPoint.y)
                     )
                     NSCursor.closedHand.set()
-                } else {
+                } else if !isFullscreenCanvasMode {
                     activeDrag = .moveSelection(lastPoint: pt)
                     NSCursor.closedHand.set()
                 }
             }
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        // Never interrupt active text input
+        guard activeTextEditor == nil else { return }
+
+        let pt = convert(event.locationInWindow, from: nil)
+
+        switch mode {
+        case .idle:
+            // Stage 1: No selection yet -> exit screenshot immediately
+            onFinish?(.cancel)
+
+        case .creatingSelection:
+            // Mid-drag right-click -> abort drag and return to idle freeze
+            mode = .idle
+            selectionRect = .zero
+            pendingClickWindowRect = nil
+            modeBarView.isHidden = false
+            updateHoveredWindow(at: pt)
+            needsDisplay = true
+            updateCursor(at: pt)
+
+        case .editing:
+            if annotations.isEmpty && inProgressAnnotation == nil {
+                // Stage 2: Selection exists with 0 annotations -> clear selection & return to frozen screen
+                stopCanvasScaleAnimation()
+                isFullscreenCanvasMode = false
+                fullscreenToolbarDock = .bottom
+                lastToolbarDodgeTime = 0
+                canvasVisualScale = 1.0
+                mode = .idle
+                selectionRect = .zero
+                activeDrag = .none
+                activeTool = nil
+                toolbarView.setActiveTool(nil)
+                toolbarView.updateUndoRedo(canUndo: false, canRedo: false)
+                toolbarView.isHidden = true
+                modeBarView.isHidden = false
+                updateHoveredWindow(at: pt)
+                needsDisplay = true
+                updateCursor(at: pt)
+            }
+            // Stage 3: At least one annotation exists -> right-click intentionally does nothing (use Esc or toolbar ×)
         }
     }
 
@@ -441,8 +843,25 @@ final class ScreenshotOverlayView: NSView {
 
         switch mode {
         case .creatingSelection(let anchor):
-            selectionRect = rectBetween(anchor, pt)
-            needsDisplay = true
+            if captureMode == .window {
+                // In explicit Window mode, keep snapping to the window under cursor rather than dragging a custom region
+                let hovered = hitTestWindow(at: pt)
+                pendingClickWindowRect = hovered
+                if hovered != hoveredWindowRect {
+                    hoveredWindowRect = hovered
+                    needsDisplay = true
+                }
+                return
+            }
+
+            // In default Smart Region mode: dragging >= 6pt switches from window-snap click to custom region box
+            if hypot(pt.x - anchor.x, pt.y - anchor.y) >= 6.0 {
+                pendingClickWindowRect = nil
+                hoveredWindowRect = nil
+                modeBarView.isHidden = true
+                selectionRect = rectBetween(anchor, pt)
+                needsDisplay = true
+            }
 
         case .editing:
             switch activeDrag {
@@ -467,7 +886,7 @@ final class ScreenshotOverlayView: NSView {
 
             case .drawingAnnotation:
                 guard var item = inProgressAnnotation else { return }
-                let clamped = clampPoint(pt, to: selectionRect)
+                let clamped = clampPoint(viewToImagePoint(pt), to: selectionRect)
                 switch item.tool {
                 case .rectangle, .ellipse:
                     if event.modifierFlags.contains(.shift) {
@@ -497,15 +916,18 @@ final class ScreenshotOverlayView: NSView {
                     break
                 }
                 inProgressAnnotation = item
+                dodgeFullscreenToolbarIfNeeded(forViewPoint: pt)
                 needsDisplay = true
 
             case .moveTextAnnotation(let index, let grabOffset):
                 guard index >= 0 && index < annotations.count else { return }
+                let imgPt = viewToImagePoint(pt)
                 var updated = annotations[index]
-                let newX = max(selectionRect.minX + 4, min(pt.x - grabOffset.x, selectionRect.maxX - 24))
-                let newY = max(selectionRect.minY + 24, min(pt.y - grabOffset.y, selectionRect.maxY - 4))
+                let newX = max(selectionRect.minX + 4, min(imgPt.x - grabOffset.x, selectionRect.maxX - 24))
+                let newY = max(selectionRect.minY + 24, min(imgPt.y - grabOffset.y, selectionRect.maxY - 4))
                 updated.startPoint = CGPoint(x: newX, y: newY)
                 annotations[index] = updated
+                dodgeFullscreenToolbarIfNeeded(forViewPoint: pt)
                 needsDisplay = true
             }
 
@@ -515,26 +937,25 @@ final class ScreenshotOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
         switch mode {
         case .creatingSelection:
-            if selectionRect.width < 8 || selectionRect.height < 8 {
-                // Accidental tiny click without drag -> stay idle cleanly
+            if let snapWindowRect = pendingClickWindowRect {
+                // Single click on a hovered window (works in both Smart Region mode and Window mode)
+                enterEditingMode(with: snapWindowRect)
+            } else if selectionRect.width >= 8 && selectionRect.height >= 8 {
+                enterEditingMode(with: selectionRect)
+            } else {
+                // Accidental tiny click on empty desktop without drag -> stay idle cleanly
                 mode = .idle
                 selectionRect = .zero
+                pendingClickWindowRect = nil
                 toolbarView.isHidden = true
-            } else {
-                selectionRect = CGRect(
-                    x: floor(selectionRect.minX),
-                    y: floor(selectionRect.minY),
-                    width: ceil(selectionRect.width),
-                    height: ceil(selectionRect.height)
-                )
-                mode = .editing
-                toolbarView.isHidden = false
-                repositionToolbar()
+                modeBarView.isHidden = false
+                updateHoveredWindow(at: pt)
+                needsDisplay = true
+                updateCursorForCurrentMouse()
             }
-            needsDisplay = true
-            updateCursorForCurrentMouse()
 
         case .editing:
             switch activeDrag {
@@ -575,14 +996,16 @@ final class ScreenshotOverlayView: NSView {
 
     // MARK: - Inline Text Editor (Chinese IME Safe + Draggable)
 
-    private func beginTextEditor(at point: CGPoint) {
+    private func beginTextEditor(atViewPoint point: CGPoint) {
         commitTextEditorIfNeeded()
 
+        let editorScale: CGFloat = isFullscreenCanvasMode ? canvasVisualScale : 1.0
         let editor = InlineAnnotationTextEditor(
             clickPoint: point,
             color: selectedColor,
             sizeTier: selectedSizeTier,
-            constrainBounds: selectionRect
+            constrainBounds: activeVisualSelectionRect,
+            displayZoom: editorScale
         )
         editor.onCommit = { [weak self] in
             self?.commitTextEditorIfNeeded()
@@ -590,8 +1013,12 @@ final class ScreenshotOverlayView: NSView {
         editor.onCancel = { [weak self] in
             self?.dismissTextEditor(commit: false)
         }
+        editor.onFrameDidChange = { [weak self] editorFrame in
+            self?.dodgeFullscreenToolbarIfNeeded(forViewRect: editorFrame)
+        }
         addSubview(editor)
         activeTextEditor = editor
+        dodgeFullscreenToolbarIfNeeded(forViewPoint: point, orRect: editor.frame)
         editor.focusTextView()
     }
 
@@ -604,7 +1031,7 @@ final class ScreenshotOverlayView: NSView {
         activeTextEditor = nil
 
         let trimmed = editor.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let anchor = editor.logicalTopLeftAnchor
+        let anchorInImage = clampPoint(viewToImagePoint(editor.viewTopLeftAnchor), to: selectionRect)
         let color = editor.annotationColor
         let sizeTier = editor.sizeTier
 
@@ -617,7 +1044,7 @@ final class ScreenshotOverlayView: NSView {
                 tool: .text,
                 color: color,
                 sizeTier: sizeTier,
-                startPoint: anchor,
+                startPoint: anchorInImage,
                 text: trimmed
             )
             annotations.append(item)
@@ -680,7 +1107,8 @@ final class ScreenshotOverlayView: NSView {
                 compositedImage: composited,
                 localAnnotations: localAnnotations,
                 screenRect: globalScreenRect,
-                scale: displayScale
+                scale: displayScale,
+                initialZoom: isFullscreenCanvasMode ? 0.90 : 1.0
             )
         )
     }
@@ -774,9 +1202,49 @@ final class ScreenshotOverlayView: NSView {
 
     // MARK: - Geometry Helpers
 
-    private func repositionToolbar() {
+    private func repositionToolbar(animated: Bool = false) {
         guard hasActiveSelection else { return }
-        toolbarView.positionRelative(to: selectionRect, in: bounds)
+        if isFullscreenCanvasMode {
+            toolbarView.positionForFullscreen(
+                dockedAtTop: fullscreenToolbarDock == .top,
+                in: bounds,
+                topSafeInset: topSafeInset,
+                animated: animated
+            )
+        } else {
+            toolbarView.positionRelative(to: activeVisualSelectionRect, in: bounds)
+        }
+    }
+
+    /// Smoothly glides the fullscreen toolbar between bottom-center and top-center safe area
+    /// ONLY when actively drawing an annotation, dragging text, or placing/typing a text box
+    /// within 24pt of the toolbar. Plain mouse hover never triggers dodging.
+    private func dodgeFullscreenToolbarIfNeeded(forViewPoint point: CGPoint, orRect rect: CGRect? = nil) {
+        guard isFullscreenCanvasMode, !toolbarView.isHidden else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastToolbarDodgeTime >= Self.toolbarDodgeCooldown else { return }
+
+        let dangerZone = toolbarView.frame.insetBy(dx: -Self.toolbarDodgePadding, dy: -Self.toolbarDodgePadding)
+        let overlapsPoint = dangerZone.contains(point)
+        let overlapsRect = rect.map { dangerZone.intersects($0) } ?? false
+        guard overlapsPoint || overlapsRect else { return }
+
+        lastToolbarDodgeTime = now
+        fullscreenToolbarDock = (fullscreenToolbarDock == .bottom) ? .top : .bottom
+        repositionToolbar(animated: true)
+    }
+
+    private func dodgeFullscreenToolbarIfNeeded(forViewRect rect: CGRect) {
+        guard isFullscreenCanvasMode, !toolbarView.isHidden else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastToolbarDodgeTime >= Self.toolbarDodgeCooldown else { return }
+
+        let dangerZone = toolbarView.frame.insetBy(dx: -Self.toolbarDodgePadding, dy: -Self.toolbarDodgePadding)
+        guard dangerZone.intersects(rect) else { return }
+
+        lastToolbarDodgeTime = now
+        fullscreenToolbarDock = (fullscreenToolbarDock == .bottom) ? .top : .bottom
+        repositionToolbar(animated: true)
     }
 
     private func point(for handle: Handle, in rect: CGRect) -> CGPoint {

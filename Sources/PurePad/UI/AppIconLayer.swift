@@ -20,12 +20,16 @@ final class AppIconLayer: CALayer {
     private let selectionLayer = CALayer()
     private let mergeRingLayer = CALayer()
     private let iconLayer = CALayer()
+    private let unselectedRingLayer = CALayer()
+    private let checkBadgeLayer = CALayer()
     private let folderBackdropLayer = CAGradientLayer()
     private var folderMiniIconLayers: [CALayer] = []
     private let labelLayer = CALayer()
 
     private var isPressed = false
     private var isMergeHighlighted = false
+    private var isBatchModeActive = false
+    private var isMultiSelected = false
     var usesExternalFolderGlass: Bool = false {
         didSet {
             if entry.isFolder {
@@ -95,6 +99,24 @@ final class AppIconLayer: CALayer {
         iconLayer.minificationFilter = .trilinear
         iconLayer.magnificationFilter = .trilinear
         addSublayer(iconLayer)
+
+        // Delicate hollow circular placeholder for unselected icons while Batch Selection Mode is active
+        unselectedRingLayer.actions = Self.disabledActions
+        unselectedRingLayer.contentsGravity = .resizeAspect
+        unselectedRingLayer.contentsScale = backingScale
+        unselectedRingLayer.contents = Self.cachedUnselectedRingImage(scale: backingScale)
+        unselectedRingLayer.isHidden = true
+        unselectedRingLayer.zPosition = 18
+        iconLayer.addSublayer(unselectedRingLayer)
+
+        // Clean circular checkmark badge for multi-selection (child of iconLayer so it tracks bounce & wiggle)
+        checkBadgeLayer.actions = Self.disabledActions
+        checkBadgeLayer.contentsGravity = .resizeAspect
+        checkBadgeLayer.contentsScale = backingScale
+        checkBadgeLayer.contents = Self.cachedSelectionBadgeImage(scale: backingScale)
+        checkBadgeLayer.isHidden = true
+        checkBadgeLayer.zPosition = 20
+        iconLayer.addSublayer(checkBadgeLayer)
 
         // Fallback folder backdrop (only used by floating drag clones; grid folders use FolderGlassTileView)
         folderBackdropLayer.actions = Self.disabledActions
@@ -233,6 +255,10 @@ final class AppIconLayer: CALayer {
     func updateBackingScale(_ scale: CGFloat) {
         contentsScale = scale
         iconLayer.contentsScale = scale
+        unselectedRingLayer.contentsScale = scale
+        unselectedRingLayer.contents = Self.cachedUnselectedRingImage(scale: scale)
+        checkBadgeLayer.contentsScale = scale
+        checkBadgeLayer.contents = Self.cachedSelectionBadgeImage(scale: scale)
         labelLayer.contentsScale = scale
         for mini in folderMiniIconLayers {
             mini.contentsScale = scale
@@ -264,6 +290,17 @@ final class AppIconLayer: CALayer {
         let iconY = bottomY + labelHeight + iconLabelGap
 
         iconLayer.frame = CGRect(x: iconX, y: iconY, width: alignedIconSize, height: alignedIconSize)
+
+        let badgeSize = floor(max(18.0, min(22.0, alignedIconSize * 0.25)))
+        let badgeInset = floor(alignedIconSize * 0.04)
+        let badgeRect = CGRect(
+            x: alignedIconSize - badgeSize - badgeInset,
+            y: alignedIconSize - badgeSize - badgeInset,
+            width: badgeSize,
+            height: badgeSize
+        )
+        unselectedRingLayer.frame = badgeRect
+        checkBadgeLayer.frame = badgeRect
 
         // Folder squircle matches native Big Sur / Sequoia icon optical body (~84.4% of full 256px canvas)
         let folderInset = floor(alignedIconSize * 0.078)
@@ -327,6 +364,186 @@ final class AppIconLayer: CALayer {
 
     func setHighlighted(_ highlighted: Bool) {
         selectionLayer.isHidden = !highlighted
+    }
+
+    /// Shows or hides the delicate hollow circular placeholder on unselected icons during Batch Selection Mode.
+    @MainActor
+    func setBatchModeActive(_ active: Bool) {
+        guard !entry.isFolder else { return }
+        isBatchModeActive = active
+        unselectedRingLayer.isHidden = !(active && !isMultiSelected)
+    }
+
+    /// Toggles multi-select state on an app icon with spring micro-scale bounce,
+    /// gentle ±1.5° random-phase wiggle (`CAKeyframeAnimation`), and a clean checkmark badge.
+    @MainActor
+    func setMultiSelected(_ selected: Bool, animated: Bool) {
+        guard !entry.isFolder else { return }
+
+        if isMultiSelected == selected {
+            unselectedRingLayer.isHidden = !(isBatchModeActive && !selected)
+            if selected && iconLayer.animation(forKey: "multiSelectWiggle") == nil {
+                startWiggleAnimation()
+            }
+            return
+        }
+
+        isMultiSelected = selected
+        checkBadgeLayer.isHidden = !selected
+        unselectedRingLayer.isHidden = !(isBatchModeActive && !selected)
+
+        if animated {
+            let bounce = CASpringAnimation(keyPath: "transform.scale")
+            bounce.fromValue = selected ? 0.87 : 1.07
+            bounce.toValue = 1.0
+            bounce.stiffness = 440.0
+            bounce.damping = 24.0
+            bounce.mass = 1.0
+            bounce.duration = bounce.settlingDuration
+            iconLayer.add(bounce, forKey: "multiSelectBounce")
+
+            if selected {
+                let badgePop = CASpringAnimation(keyPath: "transform.scale")
+                badgePop.fromValue = 0.45
+                badgePop.toValue = 1.0
+                badgePop.stiffness = 460.0
+                badgePop.damping = 22.0
+                badgePop.duration = badgePop.settlingDuration
+                checkBadgeLayer.add(badgePop, forKey: "badgePop")
+            }
+        }
+
+        if selected {
+            startWiggleAnimation()
+        } else {
+            iconLayer.removeAnimation(forKey: "multiSelectWiggle")
+        }
+    }
+
+    /// Immediately removes all multi-select wiggle/bounce animations and hides both badge and hollow placeholder.
+    @MainActor
+    func stopMultiSelectAnimation() {
+        isBatchModeActive = false
+        isMultiSelected = false
+        unselectedRingLayer.isHidden = true
+        checkBadgeLayer.isHidden = true
+        checkBadgeLayer.removeAllAnimations()
+        iconLayer.removeAnimation(forKey: "multiSelectWiggle")
+        iconLayer.removeAnimation(forKey: "multiSelectBounce")
+    }
+
+    private func startWiggleAnimation() {
+        let angle = CGFloat(1.5 * .pi / 180.0)
+        let wiggle = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        wiggle.values = [-angle, angle, -angle]
+        wiggle.keyTimes = [0.0, 0.5, 1.0]
+        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
+        wiggle.timingFunctions = [ease, ease]
+        let cycleDuration = Double.random(in: 0.27...0.31)
+        wiggle.duration = cycleDuration
+        wiggle.timeOffset = Double.random(in: 0.0..<cycleDuration)
+        wiggle.repeatCount = .infinity
+        wiggle.isRemovedOnCompletion = false
+        iconLayer.add(wiggle, forKey: "multiSelectWiggle")
+    }
+
+    @MainActor
+    private static var badgeImageCache: [Int: CGImage] = [:]
+    @MainActor
+    private static var unselectedRingCache: [Int: CGImage] = [:]
+
+    @MainActor
+    private static func cachedUnselectedRingImage(scale: CGFloat) -> CGImage? {
+        let key = max(1, Int(round(scale * 10)))
+        if let cached = unselectedRingCache[key] {
+            return cached
+        }
+
+        let pointSize: CGFloat = 22.0
+        let px = max(22, Int(ceil(pointSize * max(1.0, scale))))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: px,
+            height: px,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        ctx.scaleBy(x: CGFloat(px) / pointSize, y: CGFloat(px) / pointSize)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        let circleRect = CGRect(x: 2.0, y: 2.0, width: pointSize - 4.0, height: pointSize - 4.0)
+        // Subtle dark translucent fill + crisp white hollow ring so it reads cleanly on both light & dark icons
+        ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.22))
+        ctx.fillEllipse(in: circleRect)
+
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.80))
+        ctx.setLineWidth(1.5)
+        ctx.strokeEllipse(in: circleRect)
+
+        guard let img = ctx.makeImage() else { return nil }
+        unselectedRingCache[key] = img
+        return img
+    }
+
+    @MainActor
+    private static func cachedSelectionBadgeImage(scale: CGFloat) -> CGImage? {
+        let key = max(1, Int(round(scale * 10)))
+        if let cached = badgeImageCache[key] {
+            return cached
+        }
+
+        let pointSize: CGFloat = 22.0
+        let px = max(22, Int(ceil(pointSize * max(1.0, scale))))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: px,
+            height: px,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        ctx.scaleBy(x: CGFloat(px) / pointSize, y: CGFloat(px) / pointSize)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        let circleRect = CGRect(x: 1.5, y: 1.5, width: pointSize - 3.0, height: pointSize - 3.0)
+
+        // Crisp Apple blue circle + clean white outer ring
+        ctx.setFillColor(CGColor(red: 0.0, green: 0.478, blue: 1.0, alpha: 1.0))
+        ctx.fillEllipse(in: circleRect)
+
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.96))
+        ctx.setLineWidth(1.5)
+        ctx.strokeEllipse(in: circleRect)
+
+        // Crisp centered white checkmark (Y-up coordinates)
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+        ctx.setLineWidth(2.1)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 6.6, y: 11.1))
+        ctx.addLine(to: CGPoint(x: 9.7, y: 8.0))
+        ctx.addLine(to: CGPoint(x: 15.6, y: 14.1))
+        ctx.strokePath()
+
+        guard let img = ctx.makeImage() else { return nil }
+        badgeImageCache[key] = img
+        return img
     }
 
     func setPressed(_ pressed: Bool) {

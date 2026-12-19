@@ -55,6 +55,7 @@ final class LayoutPersistence: Sendable {
     }
 
     let storageURL: URL
+    private let ioQueue = DispatchQueue(label: "com.purepad.app.layoutPersistence", qos: .utility)
 
     init(storageURL: URL? = nil) {
         if let storageURL {
@@ -73,38 +74,68 @@ final class LayoutPersistence: Sendable {
     /// - Uninstalled apps are removed automatically.
     /// - Newly installed apps are STRICTLY appended to the last empty slot of the last page (or a new page if full).
     func loadAndReconcile(scannedApps: [AppItem]) -> LaunchpadLayout {
-        guard let data = try? Data(contentsOf: storageURL),
-              let doc = try? JSONDecoder().decode(PersistedDocument.self, from: data) else {
+        let loadedDoc: PersistedDocument? = ioQueue.sync {
+            guard FileManager.default.fileExists(atPath: storageURL.path) else {
+                return nil
+            }
+            guard let data = try? Data(contentsOf: storageURL),
+                  let doc = try? JSONDecoder().decode(PersistedDocument.self, from: data) else {
+                // Corrupt or truncated JSON on disk: preserve a best-effort backup before recovering cleanly
+                let backupURL = storageURL.deletingPathExtension().appendingPathExtension("corrupt.json")
+                try? FileManager.default.removeItem(at: backupURL)
+                try? FileManager.default.copyItem(at: storageURL, to: backupURL)
+                return nil
+            }
+            return doc
+        }
+
+        guard let doc = loadedDoc else {
             let initial = LaunchpadLayout(apps: scannedApps)
-            save(initial)
+            saveAsync(initial)
             return initial
         }
 
         let reconciled = reconcile(document: doc, scannedApps: scannedApps)
-        save(reconciled)
+        saveAsync(reconciled)
         return reconciled
     }
 
     /// Reconciles an already in-memory layout (e.g. after FSEvents notifies of install/uninstall)
-    /// using the exact same preservation + strict append-last rule.
+    /// using the exact same preservation + strict append-last rule, persisting asynchronously on the serial IO queue.
     func reconcile(currentLayout: LaunchpadLayout, scannedApps: [AppItem]) -> LaunchpadLayout {
         let doc = makeDocument(from: currentLayout)
         let reconciled = reconcile(document: doc, scannedApps: scannedApps)
         if reconciled != currentLayout {
-            save(reconciled)
+            saveAsync(reconciled)
         }
         return reconciled
     }
 
+    /// Strictly serialized, non-blocking atomic write so rapid edits never race or block the 120Hz main thread.
+    func saveAsync(_ layout: LaunchpadLayout) {
+        let doc = makeDocument(from: layout)
+        let targetURL = storageURL
+        ioQueue.async {
+            Self.writeDocumentAtomically(doc, to: targetURL)
+        }
+    }
+
     func save(_ layout: LaunchpadLayout) {
         let doc = makeDocument(from: layout)
+        let targetURL = storageURL
+        ioQueue.sync {
+            Self.writeDocumentAtomically(doc, to: targetURL)
+        }
+    }
+
+    private static func writeDocumentAtomically(_ doc: PersistedDocument, to targetURL: URL) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(doc) else { return }
 
-        let dir = storageURL.deletingLastPathComponent()
+        let dir = targetURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: storageURL, options: .atomic)
+        try? data.write(to: targetURL, options: .atomic)
     }
 
     private func makeDocument(from layout: LaunchpadLayout) -> PersistedDocument {

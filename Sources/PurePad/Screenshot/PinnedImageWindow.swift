@@ -19,15 +19,27 @@ final class PinnedImageWindow: NSWindow {
 
     // Transient edit-mode floating toolbar child window (created only while editing, freed immediately on exit)
     private var editToolbarWindow: PinnedEditToolbarWindow?
+    private var hasReleasedResources = false
 
     init(
         baseImage: CGImage,
         compositedImage: CGImage,
         annotations: [AnnotationItem],
         screenRect: CGRect,
-        scale: CGFloat
+        scale: CGFloat,
+        initialZoom: CGFloat = 1.0
     ) {
         self.originalSize = screenRect.size
+        let clampedInitialZoom = max(0.25, min(1.0, initialZoom))
+        self.currentZoom = clampedInitialZoom
+        let initialWidth = round(screenRect.width * clampedInitialZoom)
+        let initialHeight = round(screenRect.height * clampedInitialZoom)
+        let initialWindowRect = CGRect(
+            x: round(screenRect.midX - initialWidth * 0.5),
+            y: round(screenRect.midY - initialHeight * 0.5),
+            width: initialWidth,
+            height: initialHeight
+        )
         self.pinContentView = PinnedImageContentView(
             baseImage: baseImage,
             compositedImage: compositedImage,
@@ -37,7 +49,7 @@ final class PinnedImageWindow: NSWindow {
         )
 
         super.init(
-            contentRect: screenRect,
+            contentRect: initialWindowRect,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -87,19 +99,15 @@ final class PinnedImageWindow: NSWindow {
             self?.editToolbarWindow?.toolbarView.updateUndoRedo(canUndo: canUndo, canRedo: canRedo)
         }
 
-        setFrame(screenRect, display: true)
+        setFrame(initialWindowRect, display: true)
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    var isEditingAnnotations: Bool {
-        pinContentView.isEditing
-    }
-
-    func ownsEditToolbarWindow(_ window: NSWindow?) -> Bool {
-        guard let window, let editToolbarWindow else { return false }
-        return editToolbarWindow === window
+    override func close() {
+        releaseWindowResourcesIfNeeded()
+        super.close()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -271,6 +279,15 @@ final class PinnedImageWindow: NSWindow {
     }
 
     func closeAndRelease() {
+        releaseWindowResourcesIfNeeded()
+        orderOut(nil)
+        close()
+    }
+
+    private func releaseWindowResourcesIfNeeded() {
+        guard !hasReleasedResources else { return }
+        hasReleasedResources = true
+
         if let tbWindow = editToolbarWindow {
             removeChildWindow(tbWindow)
             tbWindow.orderOut(nil)
@@ -278,10 +295,10 @@ final class PinnedImageWindow: NSWindow {
             editToolbarWindow = nil
         }
         pinContentView.releaseResources()
-        orderOut(nil)
-        close()
-        onDidClose?(self)
+        onRequestOCR = nil
+        let callback = onDidClose
         onDidClose = nil
+        callback?(self)
     }
 }
 
@@ -427,6 +444,10 @@ private final class PinnedImageContentView: NSView {
 
     func releaseResources() {
         dismissTextEditor(commit: false)
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
         mosaicCache?.clear()
         mosaicCache = nil
         baseImage = nil
@@ -436,6 +457,15 @@ private final class PinnedImageContentView: NSView {
         undoSnapshots.removeAll()
         redoStack.removeAll()
         inProgressAnnotation = nil
+        onBeginEdit = nil
+        onRequestOCR = nil
+        onCopy = nil
+        onSave = nil
+        onResetZoom = nil
+        onClose = nil
+        onZoomByFactor = nil
+        onDragByDelta = nil
+        onUndoRedoStateChanged = nil
     }
 
     func updateZoom(_ zoom: CGFloat) {

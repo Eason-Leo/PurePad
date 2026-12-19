@@ -7,9 +7,10 @@ set -euo pipefail
 # inside-out signing, and packages a compressed read-only PurePad.dmg.
 #
 # Usage:
-#   ./build_dmg.sh                # Native Apple Silicon Release (recommended for macOS 26/27)
+#   ./build_dmg.sh                # Native Apple Silicon Release + DMG (recommended for macOS 26/27)
+#   ./build_dmg.sh --app-only     # Build & sign PurePad.app only (skip DMG)
 #   ./build_dmg.sh --universal    # Optional arm64 + x86_64 Universal build
-#   SIGN_IDENTITY="Developer ID Application: ..." ./build_dmg.sh
+#   SIGN_IDENTITY="PurePad Dev" ./build_dmg.sh
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -32,8 +33,18 @@ APPEX_CONTENTS="$APPEX_BUNDLE/Contents"
 APPEX_MACOS="$APPEX_CONTENTS/MacOS"
 APPEX_RESOURCES="$APPEX_CONTENTS/Resources"
 
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+SIGN_IDENTITY_SOURCE=""
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+    SIGN_IDENTITY_SOURCE="environment variable"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"PurePad Dev"'; then
+    SIGN_IDENTITY="PurePad Dev"
+    SIGN_IDENTITY_SOURCE="auto-detected local certificate"
+else
+    SIGN_IDENTITY="-"
+    SIGN_IDENTITY_SOURCE="ad-hoc fallback (PurePad Dev not found)"
+fi
 BUILD_MODE="native"
+PACKAGE_DMG=1
 SDK_PATH="$(xcrun --show-sdk-path)"
 
 for arg in "$@"; do
@@ -44,8 +55,11 @@ for arg in "$@"; do
         --universal)
             BUILD_MODE="universal"
             ;;
+        --app-only|--no-dmg)
+            PACKAGE_DMG=0
+            ;;
         --help|-h)
-            echo "Usage: ./build_dmg.sh [--native | --universal]"
+            echo "Usage: ./build_dmg.sh [--native | --universal] [--app-only]"
             exit 0
             ;;
         *)
@@ -57,8 +71,9 @@ done
 
 cd "$ROOT_DIR"
 
-echo "==> [1/7] Checking toolchain..."
+echo "==> [1/7] Checking toolchain & signing identity..."
 swift --version
+echo "    Signing Identity: ${SIGN_IDENTITY} (${SIGN_IDENTITY_SOURCE})"
 
 # Ensure OOXML blank templates exist
 if [ ! -f "$ROOT_DIR/Resources/Templates/blank.docx" ] \
@@ -138,7 +153,10 @@ if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
 fi
 
 echo "==> [5/7] Assembling ${APP_NAME}.app & embedded PlugIns/${EXT_NAME}.appex..."
-rm -rf "$APP_BUNDLE" "$DMG_PATH"
+rm -rf "$APP_BUNDLE"
+if [ "$PACKAGE_DMG" -eq 1 ]; then
+    rm -f "$DMG_PATH"
+fi
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$APPEX_MACOS" "$APPEX_RESOURCES/Templates"
 
 # Main App
@@ -163,29 +181,36 @@ cp "$ROOT_DIR/Resources/Templates/blank.pptx" "$APPEX_RESOURCES/Templates/blank.
 # Clean Finder metadata & extended attributes before signing
 xattr -cr "$APP_BUNDLE"
 
-echo "==> [6/7] Inside-out code signing (.appex with Sandbox entitlements FIRST, then ${APP_NAME}.app)..."
+echo "==> [6/7] Inside-out code signing with '${SIGN_IDENTITY}' (.appex with Sandbox entitlements FIRST, then ${APP_NAME}.app)..."
 APPEX_ENTITLEMENTS="$ROOT_DIR/Resources/FinderSync/FinderSync.entitlements"
 
-if [ "$SIGN_IDENTITY" = "-" ]; then
-    codesign --force --sign - --entitlements "$APPEX_ENTITLEMENTS" --timestamp=none "$APPEX_BUNDLE"
-    # IMPORTANT: Never pass --deep when signing outer .app, or it strips the nested .appex sandbox entitlements
-    codesign --force --sign - --timestamp=none "$APP_BUNDLE"
-else
+if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application:* ]]; then
     codesign --force --options runtime --sign "$SIGN_IDENTITY" --entitlements "$APPEX_ENTITLEMENTS" "$APPEX_BUNDLE"
+    # IMPORTANT: Never pass --deep when signing outer .app, or it strips the nested .appex sandbox entitlements
     codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+    codesign --force --sign "$SIGN_IDENTITY" --entitlements "$APPEX_ENTITLEMENTS" --timestamp=none "$APPEX_BUNDLE"
+    # IMPORTANT: Never pass --deep when signing outer .app, or it strips the nested .appex sandbox entitlements
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE"
 fi
 
 codesign --verify --strict "$APPEX_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> [7/7] Packaging compressed read-only ${APP_NAME}.dmg..."
-DMG_STAGING="$TMP_STAGE_DIR/dmg_root"
-mkdir -p "$DMG_STAGING"
+APP_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
+APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CONTENTS_DIR/Info.plist" 2>/dev/null || echo 'unknown')"
+MAIN_ARCH="$(lipo -info "$MACOS_DIR/$EXECUTABLE_NAME" 2>/dev/null || file "$MACOS_DIR/$EXECUTABLE_NAME")"
+EXT_ARCH="$(lipo -info "$APPEX_MACOS/$EXT_NAME" 2>/dev/null || file "$APPEX_MACOS/$EXT_NAME")"
 
-ditto "$APP_BUNDLE" "$DMG_STAGING/${APP_NAME}.app"
-ln -s /Applications "$DMG_STAGING/Applications"
+if [ "$PACKAGE_DMG" -eq 1 ]; then
+    echo "==> [7/7] Packaging compressed read-only ${APP_NAME}.dmg..."
+    DMG_STAGING="$TMP_STAGE_DIR/dmg_root"
+    mkdir -p "$DMG_STAGING"
 
-cat > "$DMG_STAGING/安装与首次打开说明.txt" <<'EOF'
+    ditto "$APP_BUNDLE" "$DMG_STAGING/${APP_NAME}.app"
+    ln -s /Applications "$DMG_STAGING/Applications"
+
+    cat > "$DMG_STAGING/安装与首次打开说明.txt" <<'EOF'
 PurePad 安装与首次打开说明（适用于 macOS 26 / 27）
 ================================================
 
@@ -201,36 +226,41 @@ PurePad 安装与首次打开说明（适用于 macOS 26 / 27）
    这是 macOS 下载隔离属性导致，请打开「终端」执行以下命令后重新打开即可：
    xattr -cr /Applications/PurePad.app
 
-4. 开启可选系统权限（按需启用，无需关闭 SIP 或辅助功能权限）
+4. 常用设置与可选系统权限（无需关闭 SIP 或辅助功能权限）
+   - 开机自启与启动台呼出方式：
+     可在搜索栏右侧「… → 设置… → 启动台 / 通用」中开启静默开机自启、自定义全局呼出快捷键或隐形触发角。
    - 访达右键菜单（新建文档 / 复制路径）：
-     前往「系统设置 → 通用 → 登录项与扩展 → 访达扩展」（或在 PurePad
-     搜索栏右侧「… → 设置…」点一键跳转），勾选开启「PurePad 右键菜单」。
+     在「设置 → 右键菜单」可随时开关总控，并点击一键跳转至「系统设置 → 通用 → 登录项与扩展 → 访达扩展」，
+     勾选开启「PurePad 右键菜单」。
    - 截图、标注、文字识别（OCR）与前台贴图：
-     默认快捷键 Option + A（可在「设置 → 截图」自定义）。首次触发时按提示
+     在「设置 → 截图」可随时开关总控并自定义快捷键（默认 Option + A）。首次触发时按提示
      前往「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选开启 PurePad。
 EOF
 
-hdiutil create \
-    -volname "$APP_NAME" \
-    -srcfolder "$DMG_STAGING" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "$DMG_PATH"
+    hdiutil create \
+        -volname "$APP_NAME" \
+        -srcfolder "$DMG_STAGING" \
+        -ov \
+        -format UDZO \
+        -imagekey zlib-level=9 \
+        "$DMG_PATH"
 
-# Verify DMG integrity
-hdiutil verify "$DMG_PATH" >/dev/null
+    # Verify DMG integrity
+    hdiutil verify "$DMG_PATH" >/dev/null
+    DMG_SIZE="$(du -sh "$DMG_PATH" | awk '{print $1}')"
 
-APP_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
-DMG_SIZE="$(du -sh "$DMG_PATH" | awk '{print $1}')"
-MAIN_ARCH="$(lipo -info "$MACOS_DIR/$EXECUTABLE_NAME" 2>/dev/null || file "$MACOS_DIR/$EXECUTABLE_NAME")"
-EXT_ARCH="$(lipo -info "$APPEX_MACOS/$EXT_NAME" 2>/dev/null || file "$APPEX_MACOS/$EXT_NAME")"
+    echo ""
+    echo "✅ PurePad v${APP_VERSION} Release & DMG build succeeded!"
+    echo "   App Bundle : $APP_BUNDLE ($APP_SIZE)"
+    echo "   DMG Image  : $DMG_PATH ($DMG_SIZE)"
+else
+    echo ""
+    echo "✅ PurePad v${APP_VERSION} Release app build succeeded! (DMG skipped)"
+    echo "   App Bundle : $APP_BUNDLE ($APP_SIZE)"
+fi
 
-echo ""
-echo "✅ PurePad Release & DMG build succeeded!"
-echo "   App Bundle : $APP_BUNDLE ($APP_SIZE)"
-echo "   DMG Image  : $DMG_PATH ($DMG_SIZE)"
 echo "   Main Arch  : $MAIN_ARCH"
 echo "   Appex Arch : $EXT_ARCH"
 echo "   Bundle IDs : com.purepad.app / $EXT_BUNDLE_ID"
+echo "   Signature  : $SIGN_IDENTITY ($SIGN_IDENTITY_SOURCE)"
 echo "   Min macOS  : 26.0+ (macOS 26 / 27 Native)"

@@ -13,8 +13,11 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
 
     var onRefreshApps: (() -> Void)?
     var onRevealLayoutFile: (() -> Void)?
-    var onResetLayout: (() -> Void)?
     var onSelectAppearanceMode: ((AppearanceMode) -> Void)?
+    var onToggleBatchSelectionMode: (() -> Void)?
+    var isBatchSelectionModeProvider: (() -> Bool)?
+    var hiddenAppsCountProvider: (() -> Int)?
+    var onOpenHiddenAppsOverlay: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onQuitApp: (() -> Void)?
 
@@ -288,6 +291,23 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         appearanceRoot.submenu = appearanceSubmenu
         menu.addItem(appearanceRoot)
 
+        let isBatchActive = isBatchSelectionModeProvider?() ?? false
+        let batchItem = NSMenuItem(
+            title: isBatchActive ? "退出批量选择模式" : "批量选择模式",
+            action: #selector(menuToggleBatchSelection),
+            keyEquivalent: ""
+        )
+        batchItem.target = self
+        batchItem.state = isBatchActive ? .on : .off
+        menu.addItem(batchItem)
+
+        // Root-level "已隐藏的应用 (N)…" button opening centered scrollable Liquid Glass overlay
+        let hiddenCount = hiddenAppsCountProvider?() ?? 0
+        let hiddenTitle = hiddenCount > 0 ? "已隐藏的应用 (\(hiddenCount))…" : "已隐藏的应用…"
+        let hiddenItem = NSMenuItem(title: hiddenTitle, action: #selector(menuOpenHiddenAppsOverlay), keyEquivalent: "")
+        hiddenItem.target = self
+        menu.addItem(hiddenItem)
+
         let settingsItem = NSMenuItem(title: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -301,10 +321,6 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         let revealItem = NSMenuItem(title: "打开布局配置 (layout.json)", action: #selector(menuRevealLayout), keyEquivalent: "")
         revealItem.target = self
         menu.addItem(revealItem)
-
-        let resetItem = NSMenuItem(title: "重置为默认排序", action: #selector(menuResetLayout), keyEquivalent: "")
-        resetItem.target = self
-        menu.addItem(resetItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -327,10 +343,11 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         onSelectAppearanceMode?(mode)
     }
 
+    @objc private func menuToggleBatchSelection() { onToggleBatchSelectionMode?() }
+    @objc private func menuOpenHiddenAppsOverlay() { onOpenHiddenAppsOverlay?() }
     @objc private func menuOpenSettings() { onOpenSettings?() }
     @objc private func menuRefreshApps() { onRefreshApps?() }
     @objc private func menuRevealLayout() { onRevealLayoutFile?() }
-    @objc private func menuResetLayout() { onResetLayout?() }
     @objc private func menuHideLaunchpad() { onEscapePressed?() }
     @objc private func menuQuitApp() { onQuitApp?() }
 

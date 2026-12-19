@@ -146,20 +146,43 @@ final class ScreenshotHotkeyManager {
     static let shared = ScreenshotHotkeyManager()
 
     var onHotkeyPressed: (() -> Void)?
+    private(set) var isFeatureEnabled: Bool = false
     private(set) var currentShortcut: ScreenshotShortcut?
-    private(set) var lastRegistrationSucceeded: Bool = false
+    private(set) var lastRegistrationSucceeded: Bool = true
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRef: EventHotKeyRef?
     private var isPaused: Bool = false
 
+    private static let featureEnabledKey = "com.purepad.app.screenshotFeatureEnabled"
     private static let hotKeySignature: OSType = 0x50505343 // 'PPSC'
     private static let hotKeyIDValue: UInt32 = 1
 
     private init() {
-        installEventHandlerIfNeeded()
+        if let savedEnabled = UserDefaults.standard.object(forKey: Self.featureEnabledKey) as? Bool {
+            isFeatureEnabled = savedEnabled
+        } else {
+            isFeatureEnabled = false
+        }
         currentShortcut = ScreenshotShortcut.loadSaved()
-        applyRegistration()
+        if isFeatureEnabled {
+            installEventHandlerIfNeeded()
+            applyRegistration()
+        }
+    }
+
+    @discardableResult
+    func setFeatureEnabled(_ enabled: Bool) -> Bool {
+        isFeatureEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.featureEnabledKey)
+        if enabled {
+            installEventHandlerIfNeeded()
+            return applyRegistration()
+        } else {
+            unregisterCurrentHotKey()
+            lastRegistrationSucceeded = true
+            return true
+        }
     }
 
     func updateShortcut(_ shortcut: ScreenshotShortcut?) -> Bool {
@@ -188,7 +211,7 @@ final class ScreenshotHotkeyManager {
 
         let userData = Unmanaged.passUnretained(self).toOpaque()
         let callback: EventHandlerUPP = { _, eventRef, userData in
-            guard let eventRef, let userData else { return noErr }
+            guard let eventRef, let userData else { return OSStatus(eventNotHandledErr) }
             var hotKeyID = EventHotKeyID()
             let status = GetEventParameter(
                 eventRef,
@@ -206,8 +229,9 @@ final class ScreenshotHotkeyManager {
                 Task { @MainActor in
                     manager.handleHotKeyTriggered()
                 }
+                return noErr
             }
-            return noErr
+            return OSStatus(eventNotHandledErr)
         }
 
         InstallEventHandler(
@@ -223,10 +247,11 @@ final class ScreenshotHotkeyManager {
     @discardableResult
     private func applyRegistration() -> Bool {
         unregisterCurrentHotKey()
-        guard !isPaused, let shortcut = currentShortcut else {
-            lastRegistrationSucceeded = (currentShortcut == nil)
+        guard isFeatureEnabled, !isPaused, let shortcut = currentShortcut else {
+            lastRegistrationSucceeded = (!isFeatureEnabled || currentShortcut == nil)
             return lastRegistrationSucceeded
         }
+        installEventHandlerIfNeeded()
 
         let hotKeyID = EventHotKeyID(
             signature: Self.hotKeySignature,
@@ -260,7 +285,7 @@ final class ScreenshotHotkeyManager {
     }
 
     private func handleHotKeyTriggered() {
-        guard !isPaused else { return }
+        guard isFeatureEnabled, !isPaused else { return }
         onHotkeyPressed?()
     }
 }

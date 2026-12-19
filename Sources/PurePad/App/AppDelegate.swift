@@ -15,30 +15,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let iconCache = IconCache(pixelSize: 256)
     private let wallpaperManager = WallpaperManager()
     private let layoutPersistence = LayoutPersistence()
+    private let hiddenAppsPersistence = HiddenAppsPersistence()
     private let screenshotCoordinator = ScreenshotCoordinator()
     private var directoryWatcher: AppDirectoryWatcher?
 
+    private var allScannedApps: [AppItem] = []
+    private var hiddenAppIDs = Set<String>()
     private var currentLayout = LaunchpadLayout(pages: [[]])
     private var currentAppearanceMode = AppearanceMode.loadSaved()
     private var window: LaunchpadWindow?
     private var viewController: LaunchpadViewController?
-    private var settingsWindowController: SettingsWindowController?
 
     private var presentationState: PresentationState = .hidden
+    private var isVisible: Bool = false
+    private var isAnimating: Bool = false
     private var transitionToken: Int = 0
     private var hasCompletedInitialBootstrap = false
+    private var launchedSilentlyAtLogin = false
     private var lastShowTimestamp: TimeInterval = 0
-    private var lastHideTimestamp: TimeInterval = 0
+    private var isDockDragActive = false
+    private var systemAppearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        launchedSilentlyAtLogin = LaunchAtLoginManager.isLaunchedSilentlyAtLogin()
         // Ensure shared Finder Sync config exists on disk right away so the extension can read defaults
         if !FileManager.default.fileExists(atPath: FinderMenuConfig.sharedConfigURL().path) {
             FinderMenuConfig().saveAndNotify()
         }
+        hiddenAppIDs = hiddenAppsPersistence.load()
         setupMainMenu()
         setupWindowAndController()
         setupScreenshotCoordinator()
+        setupLaunchpadTriggers()
         observeSystemNotifications()
         startDirectoryWatcher()
 
@@ -52,45 +61,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !screenshotCoordinator.isScreenshotSessionActive else { return false }
 
         let now = ProcessInfo.processInfo.systemUptime
-        switch presentationState {
-        case .hidden, .hiding:
+        if !isVisible || presentationState == .hidden || presentationState == .hiding {
             presentLaunchpad()
-        case .showing:
-            break
-        case .shown:
-            if now - lastShowTimestamp >= 0.45 {
-                dismissLaunchpad(hideApp: true)
-            }
+        } else if presentationState == .shown && now - lastShowTimestamp >= 0.40 {
+            dismissLaunchpad(hideApp: true)
         }
         return false
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) {
-        guard hasCompletedInitialBootstrap else { return }
-        // Don't auto-summon fullscreen Launchpad if user is interacting with Settings, Screenshot, or Pinned floating images
-        if settingsWindowController?.window?.isVisible == true
-            || screenshotCoordinator.isScreenshotSessionActive
-            || screenshotCoordinator.hasVisiblePinnedWindows {
-            return
-        }
-        if presentationState == .hidden {
-            let elapsedSinceHide = ProcessInfo.processInfo.systemUptime - lastHideTimestamp
-            if elapsedSinceHide > 0.12 {
-                presentLaunchpad()
-            }
-        }
-    }
-
     func applicationDidResignActive(_ notification: Notification) {
+        guard !isDockDragActive else { return }
         let elapsedSinceShow = ProcessInfo.processInfo.systemUptime - lastShowTimestamp
         guard elapsedSinceShow > 0.20 else { return }
-        if presentationState == .shown || presentationState == .showing {
+        if isVisible || presentationState == .shown || presentationState == .showing {
             dismissLaunchpad(hideApp: false)
         }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        directoryWatcher?.stop()
+        directoryWatcher = nil
+        screenshotCoordinator.teardownActiveSession()
+        systemAppearanceObservation?.invalidate()
+        systemAppearanceObservation = nil
     }
 
     // MARK: - Bootstrap & Data Sync
@@ -101,7 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             scanner.scanApplications()
         }.value
 
-        let persistedLayout = layoutPersistence.loadAndReconcile(scannedApps: apps)
+        allScannedApps = apps
+        let visibleApps = apps.filter { !hiddenAppIDs.contains($0.id) }
+        let persistence = self.layoutPersistence
+        let persistedLayout: LaunchpadLayout = await Task.detached(priority: .userInitiated) {
+            persistence.loadAndReconcile(scannedApps: visibleApps)
+        }.value
         currentLayout = persistedLayout
 
         // Preload first page icons (including apps inside folders on page 1) immediately
@@ -122,10 +124,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await refreshClassicWallpaper(for: targetScreen(), forceReload: false)
         }
 
+        viewController?.setSearchableApps(apps)
         viewController?.setLayout(persistedLayout)
 
         hasCompletedInitialBootstrap = true
-        presentLaunchpad()
+        if launchedSilentlyAtLogin {
+            // Silent login launch: remain resident in background without popping up fullscreen Launchpad
+            HotCornerManager.shared.ensurePanelsAlive()
+        } else {
+            presentLaunchpad()
+        }
 
         // Warm remaining icons in background (without evicting page 1)
         let firstPageIDs = Set(firstPageApps.map(\.id))
@@ -144,10 +152,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let apps: [AppItem] = await Task.detached(priority: .utility) {
                 scanner.scanApplications()
             }.value
+            self.allScannedApps = apps
             self.iconCache.evict(keepingValidIDs: Set(apps.map(\.id)))
             await self.iconCache.preload(items: apps)
+            self.viewController?.setSearchableApps(apps)
 
-            let reconciled = persistence.reconcile(currentLayout: self.currentLayout, scannedApps: apps)
+            let visibleApps = apps.filter { !self.hiddenAppIDs.contains($0.id) }
+            let reconciled = persistence.reconcile(currentLayout: self.currentLayout, scannedApps: visibleApps)
             if reconciled != self.currentLayout || forceRefreshUI {
                 self.currentLayout = reconciled
                 self.viewController?.setLayout(reconciled)
@@ -164,12 +175,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let apps: [AppItem] = await Task.detached(priority: .userInitiated) {
                 scanner.scanApplications()
             }.value
+            self.allScannedApps = apps
             await self.iconCache.preload(items: apps)
-            let fresh = LaunchpadLayout(apps: apps)
+            self.viewController?.setSearchableApps(apps)
+            let visibleApps = apps.filter { !self.hiddenAppIDs.contains($0.id) }
+            let fresh = LaunchpadLayout(apps: visibleApps)
             self.currentLayout = fresh
-            persistence.save(fresh)
+            persistence.saveAsync(fresh)
             self.viewController?.setLayout(fresh)
         }
+    }
+
+    // MARK: - Hidden Apps Management
+
+    private func currentHiddenApps() -> [AppItem] {
+        allScannedApps
+            .filter { hiddenAppIDs.contains($0.id) }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    private func hideApps(_ apps: [AppItem]) {
+        let idsToHide = Set(apps.map(\.id))
+        guard !idsToHide.isEmpty else { return }
+        hiddenAppIDs.formUnion(idsToHide)
+        persistHiddenApps()
+
+        currentLayout.removeApps(withIDs: idsToHide)
+        persistLayout(currentLayout)
+        viewController?.setLayout(currentLayout)
+    }
+
+    private func restoreHiddenApp(_ app: AppItem) {
+        guard hiddenAppIDs.remove(app.id) != nil else { return }
+        persistHiddenApps()
+
+        let visibleApps = allScannedApps.filter { !hiddenAppIDs.contains($0.id) }
+        let reconciled = layoutPersistence.reconcile(currentLayout: currentLayout, scannedApps: visibleApps)
+        currentLayout = reconciled
+        viewController?.setLayout(reconciled)
+    }
+
+    private func restoreAllHiddenApps() {
+        guard !hiddenAppIDs.isEmpty else { return }
+        hiddenAppIDs.removeAll()
+        persistHiddenApps()
+
+        let reconciled = layoutPersistence.reconcile(currentLayout: currentLayout, scannedApps: allScannedApps)
+        currentLayout = reconciled
+        viewController?.setLayout(reconciled)
+    }
+
+    private func persistHiddenApps() {
+        hiddenAppsPersistence.saveAsync(hiddenAppIDs)
+    }
+
+    private func persistLayout(_ layout: LaunchpadLayout) {
+        layoutPersistence.saveAsync(layout)
     }
 
     // MARK: - Instant Present & Hide
@@ -181,6 +242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         transitionToken += 1
         let token = transitionToken
         presentationState = .showing
+        isVisible = true
+        isAnimating = true
         lastShowTimestamp = ProcessInfo.processInfo.systemUptime
 
         // Dynamically detect MacBook Notch display vs External Display & Dock height every time Launchpad opens
@@ -197,38 +260,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.isHidden {
             NSApp.unhide(nil)
         }
-        // Guarantee active Key & Main Window on every summon so NSGlassEffectView always renders in active state
-        NSApp.activate()
+        // Force immediate foreground activation so Launchpad becomes Key Window reliably from Dock, Hotkey, or HotCorner
+        NSApp.activate(ignoringOtherApps: true)
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         window.makeMain()
 
-        viewController.animateIn { [weak self] in
+        var didFinishShow = false
+        let finishShow: @MainActor () -> Void = { [weak self] in
+            guard !didFinishShow else { return }
+            didFinishShow = true
             guard let self, self.transitionToken == token, self.presentationState == .showing else { return }
             self.presentationState = .shown
+            self.isVisible = true
+            self.isAnimating = false
+        }
+
+        viewController.animateIn {
+            finishShow()
+        }
+        // Safety fallback so presentation state can never stay locked in .showing
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            finishShow()
         }
     }
 
-    private func dismissLaunchpad(hideApp: Bool) {
+    private func dismissLaunchpad(hideApp: Bool, immediate: Bool = false) {
         guard let window, let viewController else { return }
-        guard presentationState == .shown || presentationState == .showing else { return }
+        guard isVisible || presentationState == .shown || presentationState == .showing || window.isVisible else {
+            forceResetHiddenState()
+            return
+        }
 
         transitionToken += 1
         let token = transitionToken
         presentationState = .hiding
-        lastHideTimestamp = ProcessInfo.processInfo.systemUptime
+        isAnimating = !immediate
+        HotCornerManager.shared.notifyLaunchpadDidHide()
 
-        viewController.animateOut { [weak self] in
-            guard let self, self.transitionToken == token, self.presentationState == .hiding else { return }
+        var didFinishHide = false
+        let finalizeHide: @MainActor () -> Void = { [weak self] in
+            guard !didFinishHide else { return }
+            didFinishHide = true
+            guard let self, self.transitionToken == token else { return }
+
             window.orderOut(nil)
             viewController.resetTransientStateAfterHide()
-            self.presentationState = .hidden
-            self.lastHideTimestamp = ProcessInfo.processInfo.systemUptime
-            // Never call NSApp.hide(nil) while floating pinned screenshots are on screen,
-            // otherwise macOS would hide the pinned images along with Launchpad.
-            if hideApp && !self.screenshotCoordinator.hasVisiblePinnedWindows {
-                NSApp.hide(nil)
+            self.forceResetHiddenState()
+            HotCornerManager.shared.notifyLaunchpadDidHide()
+
+            // Asynchronously hand focus back to the desktop or previous app after ordering out Launchpad.
+            // Never call NSApp.hide(nil) while floating pinned screenshots or Settings are open.
+            let shouldHideApp = hideApp
+                && !self.screenshotCoordinator.hasVisiblePinnedWindows
+                && SettingsWindowController.shared.window?.isVisible != true
+            if shouldHideApp {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isVisible, !self.isAnimating else { return }
+                    guard !self.screenshotCoordinator.hasVisiblePinnedWindows,
+                          SettingsWindowController.shared.window?.isVisible != true else { return }
+                    NSApp.hide(nil)
+                    HotCornerManager.shared.ensurePanelsAlive()
+                }
             }
+        }
+
+        if immediate {
+            finalizeHide()
+            return
+        }
+
+        viewController.animateOut {
+            finalizeHide()
+        }
+        // Safety fallback so state locks (isVisible / isAnimating) are always reliably cleared
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+            finalizeHide()
+        }
+    }
+
+    private func forceResetHiddenState() {
+        presentationState = .hidden
+        isVisible = false
+        isAnimating = false
+    }
+
+    private func toggleLaunchpadVisibility() {
+        guard hasCompletedInitialBootstrap else { return }
+        guard !screenshotCoordinator.isScreenshotSessionActive else { return }
+        if !isVisible || presentationState == .hidden || presentationState == .hiding {
+            presentLaunchpad()
+        } else {
+            dismissLaunchpad(hideApp: true)
         }
     }
 
@@ -251,10 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         vc.onLayoutDidChange = { [weak self] updatedLayout in
             guard let self else { return }
             self.currentLayout = updatedLayout
-            let persistence = self.layoutPersistence
-            Task.detached(priority: .utility) {
-                persistence.save(updatedLayout)
-            }
+            self.layoutPersistence.saveAsync(updatedLayout)
         }
         vc.onDismissRequested = { [weak self] in
             self?.dismissLaunchpad(hideApp: true)
@@ -268,11 +388,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.dismissLaunchpad(hideApp: false)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
-        vc.onResetLayoutRequested = { [weak self] in
-            self?.resetToDefaultLayout()
-        }
         vc.onSelectAppearanceModeRequested = { [weak self] mode in
             self?.applyAppearanceMode(mode)
+        }
+        vc.onHideAppsRequested = { [weak self] apps in
+            self?.hideApps(apps)
+        }
+        vc.onRestoreHiddenAppRequested = { [weak self] app in
+            self?.restoreHiddenApp(app)
+        }
+        vc.onRestoreAllHiddenAppsRequested = { [weak self] in
+            self?.restoreAllHiddenApps()
+        }
+        vc.hiddenAppsProvider = { [weak self] in
+            self?.currentHiddenApps() ?? []
+        }
+        vc.onDockDragStateChanged = { [weak self] active in
+            self?.isDockDragActive = active
         }
         vc.onOpenSettingsRequested = { [weak self] in
             self?.openSettingsWindow()
@@ -286,8 +418,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.appearance = currentAppearanceMode.nsAppearance
         win.contentViewController = vc
         win.setFrame(screen.frame, display: false)
-        win.onEscapePressed = { [weak self] in
-            self?.dismissLaunchpad(hideApp: true)
+        win.onEscapePressed = { [weak vc] in
+            vc?.handleEscapeAction()
         }
 
         self.viewController = vc
@@ -298,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentAppearanceMode = mode
         mode.save()
         window?.appearance = mode.nsAppearance
-        settingsWindowController?.window?.appearance = mode.isClassicSequoia ? nil : mode.nsAppearance
+        SettingsWindowController.shared.window?.appearance = mode.isClassicSequoia ? nil : mode.nsAppearance
         viewController?.setAppearanceMode(mode)
         if mode.isClassicSequoia {
             applyCachedOrLoadClassicWallpaper(for: targetScreen())
@@ -306,19 +438,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettingsWindow() {
-        // Dismiss fullscreen Launchpad cleanly without hiding the app so Settings stays frontmost
-        if presentationState == .shown || presentationState == .showing {
-            dismissLaunchpad(hideApp: false)
+        // Immediately order out the fullscreen Launchpad before bringing the singleton Settings window to front
+        if isVisible || presentationState == .shown || presentationState == .showing || window?.isVisible == true {
+            dismissLaunchpad(hideApp: false, immediate: true)
         }
-        if settingsWindowController == nil {
-            let controller = SettingsWindowController()
-            controller.onTestScreenshot = { [weak self] in
-                self?.screenshotCoordinator.beginScreenshot()
-            }
-            settingsWindowController = controller
+        let controller = SettingsWindowController.shared
+        controller.onTestScreenshot = { [weak self] in
+            self?.screenshotCoordinator.beginScreenshot()
+        }
+        controller.onResetLayout = { [weak self] in
+            self?.resetToDefaultLayout()
         }
         let settingsAppearance = currentAppearanceMode.isClassicSequoia ? nil : currentAppearanceMode.nsAppearance
-        settingsWindowController?.showSettings(appearance: settingsAppearance)
+        controller.showSettings(appearance: settingsAppearance)
     }
 
     private func setupScreenshotCoordinator() {
@@ -327,14 +459,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         screenshotCoordinator.onWillBeginScreenshot = { [weak self] in
             guard let self else { return }
-            if self.presentationState == .shown || self.presentationState == .showing {
+            if self.isVisible || self.presentationState == .shown || self.presentationState == .showing || self.window?.isVisible == true {
                 self.window?.orderOut(nil)
                 self.viewController?.resetTransientStateAfterHide()
-                self.presentationState = .hidden
-                self.lastHideTimestamp = ProcessInfo.processInfo.systemUptime
+                self.forceResetHiddenState()
+                HotCornerManager.shared.notifyLaunchpadDidHide()
             }
         }
         screenshotCoordinator.startGlobalHotkeyListening()
+    }
+
+    private func setupLaunchpadTriggers() {
+        LaunchpadHotkeyManager.shared.onHotkeyPressed = { [weak self] in
+            self?.toggleLaunchpadVisibility()
+        }
+
+        HotCornerManager.shared.canTriggerNow = { [weak self] in
+            guard let self else { return false }
+            return self.hasCompletedInitialBootstrap
+                && !self.isVisible
+                && !self.isAnimating
+                && self.presentationState == .hidden
+                && !self.screenshotCoordinator.isScreenshotSessionActive
+        }
+        HotCornerManager.shared.onTriggerLaunchpad = { [weak self] in
+            self?.presentLaunchpad()
+        }
+        HotCornerManager.shared.startIfConfigured()
     }
 
     private func applyCachedOrLoadClassicWallpaper(for screen: NSScreen) {
@@ -383,6 +534,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil
         )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleSystemDidWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
 
         NotificationCenter.default.addObserver(
             self,
@@ -397,6 +554,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("com.apple.desktop"),
             object: nil
         )
+
+        systemAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemAppearanceChanged()
+            }
+        }
+    }
+
+    private func handleSystemAppearanceChanged() {
+        viewController?.refreshEffectiveAppearance()
+    }
+
+    @objc private func handleSystemDidWake() {
+        wallpaperManager.invalidateAll()
+        if window?.isVisible != true {
+            forceResetHiddenState()
+        }
+        if currentAppearanceMode.isClassicSequoia {
+            let screen = targetScreen()
+            Task { @MainActor [weak self] in
+                await self?.refreshClassicWallpaper(for: screen, forceReload: false)
+            }
+        }
     }
 
     @objc private func handleWallpaperOrSpaceChange() {

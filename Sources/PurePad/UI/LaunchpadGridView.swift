@@ -1,23 +1,25 @@
 import AppKit
 import QuartzCore
 
-/// Pure CALayer 7x5 Launchpad icon grid with:
+/// Pure CALayer 8x5 Launchpad icon grid with:
 /// - Locked 120Hz ProMotion CADisplayLink spring paging & VSync-paced trackpad swiping
-/// - Free drag-and-drop reordering with smooth spring neighbor displacement
-/// - Left/right screen-edge hover auto page turning (and automatic trailing page creation)
-/// - Drag-to-merge folder creation & drop-into-folder with frosted glass highlight preview
-/// - Seamless external drag handoff for apps dragged out of an expanded folder
+/// - Free drag-and-drop reordering, cross-page edge turning, folder merging & Dock pinning handoff
+/// - Right-click hide app, folder dissolve, Command+Click & marquee batch multi-selection
 @MainActor
-final class LaunchpadGridView: NSView {
+final class LaunchpadGridView: NSView, NSDraggingSource {
     var onLaunchApp: ((AppItem) -> Void)?
     var onOpenFolder: ((FolderItem, CGRect) -> Void)?
     var onLayoutDidChange: ((LaunchpadLayout) -> Void)?
     var onDismissRequested: (() -> Void)?
     var onPageStateChanged: ((_ currentPage: Int, _ pageCount: Int, _ continuousProgress: CGFloat) -> Void)?
+    var onHideAppsRequested: (([AppItem]) -> Void)?
+    var onMultiSelectStateChanged: ((_ isBatchMode: Bool, _ selectedCount: Int) -> Void)?
+    var onDockDragStateChanged: ((Bool) -> Void)?
 
     private let pagesContainerLayer = CALayer()
     private let emptyStateLayer = CATextLayer()
     private let edgeGlowLayer = CAGradientLayer()
+    private let marqueeLayer = CALayer()
 
     // Single shared NSGlassEffectContainerView batches all folder NSGlassEffectView tiles into one GPU pass.
     // Regular App icons remain 100% pure CALayer textures (zero glass views) for locked 120Hz ProMotion performance.
@@ -29,6 +31,8 @@ final class LaunchpadGridView: NSView {
     private var isClassicStyle: Bool = false
 
     private var layoutModel = LaunchpadLayout(pages: [[]])
+    private var allSearchableApps: [AppItem]?
+    private var activeSearchQuery: String = ""
     private var displayedPages: [[LaunchpadEntry]] = [[]]
     private var pageLayers: [CALayer] = []
     private var tileLayersByPage: [[AppIconLayer]] = []
@@ -62,19 +66,38 @@ final class LaunchpadGridView: NSView {
     private var recentDeltas: [(time: TimeInterval, delta: CGFloat)] = []
     private var lastDiscreteWheelTime: TimeInterval = 0
 
-    // Pointer & Drag-and-drop state
+    // Pointer, Multi-Select & Drag-and-drop state
     private weak var pressedTile: AppIconLayer?
     private var mouseDownPoint: CGPoint = .zero
     private var mouseDownOnEmptySpace: Bool = false
+    private var toggleSelectOnMouseUp: Bool = false
+
+    private(set) var isBatchSelectionMode: Bool = false
+    private var selectedAppIDs = Set<String>()
+    private var isMarqueeSelecting: Bool = false
+    private var marqueeStartPoint: CGPoint = .zero
+    private var marqueePreExistingSelection = Set<String>()
+
+    var isMultiSelecting: Bool {
+        isBatchSelectionMode || !selectedAppIDs.isEmpty
+    }
+
+    private var bottomDockHeight: CGFloat = 0
+    private var isSystemDockDragActive: Bool = false
 
     private struct ActiveDrag {
         let entry: LaunchpadEntry
-        let floatingLayer: AppIconLayer
+        let batchApps: [AppItem]? // Non-nil when batch-dragging multiple selected apps
+        let floatingLayer: CALayer
         let grabOffset: CGPoint
         var placeholderPage: Int
         var placeholderIndex: Int
         var isExternal: Bool
         var originalLayoutBackup: LaunchpadLayout
+
+        var isBatchDrag: Bool {
+            (batchApps?.count ?? 0) > 1
+        }
     }
 
     private var activeDrag: ActiveDrag?
@@ -102,11 +125,6 @@ final class LaunchpadGridView: NSView {
         let iconSize: CGFloat
     }
     private var metrics = GridMetrics(cellWidth: 140, cellHeight: 130, gridOriginX: 168, gridTopY: 760, iconSize: 84)
-
-    var gridLeadingX: CGFloat { metrics.gridOriginX }
-    var gridVerticalCenterY: CGFloat {
-        metrics.gridTopY - (metrics.cellHeight * CGFloat(LaunchpadGridConfig.rows)) * 0.5
-    }
 
     private static let noImplicitActions: [String: CAAction] = [
         "position": NSNull(),
@@ -158,12 +176,65 @@ final class LaunchpadGridView: NSView {
         folderGlassContainer.contentView = folderGlassCanvas
         addSubview(folderGlassContainer)
 
-        // Top-most pass-through layer host so dragged floating icons always render ABOVE folder glass views
+        // Top-most pass-through layer host so dragged floating icons & rubber-band box render ABOVE folder glass views
         dragOverlayView.autoresizingMask = [.width, .height]
         addSubview(dragOverlayView)
+
+        marqueeLayer.actions = Self.noImplicitActions
+        marqueeLayer.cornerRadius = 6.0
+        marqueeLayer.borderWidth = 1.25
+        marqueeLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+        marqueeLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.72).cgColor
+        marqueeLayer.zPosition = 460
+        marqueeLayer.isHidden = true
+        dragOverlayView.layer?.addSublayer(marqueeLayer)
     }
 
     // MARK: - Public Data & Search API
+
+    func setBottomDockHeight(_ height: CGFloat) {
+        bottomDockHeight = max(0, height)
+    }
+
+    func setSearchableApps(_ apps: [AppItem]) {
+        allSearchableApps = apps
+        if isSearchActive && !activeSearchQuery.isEmpty {
+            applySearchQuery(activeSearchQuery)
+        }
+    }
+
+    func enterBatchSelectionMode(initialAppID: String? = nil) {
+        guard !isSearchActive else { return }
+        isBatchSelectionMode = true
+        if let id = initialAppID, let tile = tileLookup[id], !tile.entry.isFolder {
+            selectedAppIDs.insert(id)
+            tile.setMultiSelected(true, animated: true)
+        }
+        applyBatchModeStateToAllTiles(active: true)
+        onMultiSelectStateChanged?(isMultiSelecting, selectedAppIDs.count)
+    }
+
+    func exitMultiSelectMode(animated: Bool = true) {
+        cancelMarqueeSelection()
+        guard isBatchSelectionMode || !selectedAppIDs.isEmpty else { return }
+        isBatchSelectionMode = false
+        for id in selectedAppIDs {
+            if animated {
+                tileLookup[id]?.setMultiSelected(false, animated: true)
+            } else {
+                tileLookup[id]?.stopMultiSelectAnimation()
+            }
+        }
+        selectedAppIDs.removeAll()
+        applyBatchModeStateToAllTiles(active: false)
+        onMultiSelectStateChanged?(false, 0)
+    }
+
+    private func applyBatchModeStateToAllTiles(active: Bool) {
+        for tile in tileLookup.values where !tile.entry.isFolder {
+            tile.setBatchModeActive(active)
+        }
+    }
 
     func setLayout(_ layout: LaunchpadLayout) {
         guard activeDrag == nil else { return }
@@ -209,6 +280,7 @@ final class LaunchpadGridView: NSView {
 
     func applySearchQuery(_ query: String) {
         cancelActiveDragIfNeeded()
+        activeSearchQuery = query
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             guard isSearchActive else { return }
@@ -220,12 +292,17 @@ final class LaunchpadGridView: NSView {
             return
         }
 
+        if isMultiSelecting {
+            exitMultiSelectMode(animated: false)
+        }
+
         if !isSearchActive {
             savedNormalPage = currentPage
             isSearchActive = true
         }
 
-        let matched = layoutModel.allApps
+        let searchPool = allSearchableApps ?? layoutModel.allApps
+        let matched = searchPool
             .filter { $0.matches(query: trimmed) }
             .sorted { lhs, rhs in
                 let s1 = lhs.matchScore(for: trimmed)
@@ -284,8 +361,24 @@ final class LaunchpadGridView: NSView {
         goToPage(currentPage + 1, animated: true)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopAnimations()
+        }
+    }
+
     func stopAnimations() {
         cancelActiveDragIfNeeded()
+        cancelMarqueeSelection()
+        for tile in tileLookup.values {
+            tile.stopMultiSelectAnimation()
+        }
+        if isBatchSelectionMode || !selectedAppIDs.isEmpty {
+            selectedAppIDs.removeAll()
+            isBatchSelectionMode = false
+            onMultiSelectStateChanged?(false, 0)
+        }
         invalidateDisplayLink()
         isSpringAnimating = false
         isTrackpadDragging = false
@@ -443,6 +536,7 @@ final class LaunchpadGridView: NSView {
 
         rebuildFolderGlassViews(backingScale: backingScale)
         layoutAllPages(animated: false)
+        reapplyMultiSelectionVisuals()
         CATransaction.commit()
     }
 
@@ -623,9 +717,27 @@ final class LaunchpadGridView: NSView {
         tileLookup = nextTileLookup
         syncFolderGlassViewsToDisplayedPages(backingScale: backingScale)
         updateFolderGlassFrames()
+        reapplyMultiSelectionVisuals()
         CATransaction.commit()
 
         notifyPageState()
+    }
+
+    private func reapplyMultiSelectionVisuals() {
+        guard activeDrag?.isBatchDrag != true else { return }
+        let batchActive = isMultiSelecting
+        if !selectedAppIDs.isEmpty {
+            selectedAppIDs = selectedAppIDs.filter { id in
+                guard let tile = tileLookup[id] else { return false }
+                return !tile.entry.isFolder
+            }
+        }
+        for tile in tileLookup.values where !tile.entry.isFolder {
+            tile.setBatchModeActive(batchActive)
+            if selectedAppIDs.contains(tile.entryID) {
+                tile.setMultiSelected(true, animated: false)
+            }
+        }
     }
 
     private func layoutAllPages(animated: Bool) {
@@ -947,18 +1059,25 @@ final class LaunchpadGridView: NSView {
         }
     }
 
-    // MARK: - Pointer Click & Drag-and-Drop Reordering / Folder Merging
+    // MARK: - Pointer Click, Multi-Selection, Context Menu & Drag-and-Drop
 
     override func mouseDown(with event: NSEvent) {
-        guard activeDrag == nil else { return }
+        guard activeDrag == nil && !isSystemDockDragActive else { return }
         let point = convert(event.locationInWindow, from: nil)
         mouseDownPoint = point
         pressedTile?.setPressed(false)
         pressedTile = nil
         mouseDownOnEmptySpace = false
+        toggleSelectOnMouseUp = false
+        cancelMarqueeSelection()
+
+        let isCommandHeld = event.modifierFlags.contains(.command)
 
         if let tile = hitTestTile(at: point) {
             pressedTile = tile
+            if !isSearchActive && !tile.entry.isFolder && (isMultiSelecting || isCommandHeld) {
+                toggleSelectOnMouseUp = true
+            }
             tile.setPressed(true)
             folderGlassViews[tile.entryID]?.setPressed(true)
         } else {
@@ -967,17 +1086,54 @@ final class LaunchpadGridView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isSystemDockDragActive else { return }
         let point = convert(event.locationInWindow, from: nil)
 
         if activeDrag != nil {
-            updateActiveDrag(at: point)
+            updateActiveDrag(at: point, event: event)
+            return
+        }
+
+        if isMarqueeSelecting {
+            updateMarqueeSelection(to: point)
             return
         }
 
         let distance = hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y)
         if distance > 7.0 {
+            // Rubber-band marquee multi-selection on empty space in multi-select / batch mode
+            if !isSearchActive && isMultiSelecting && mouseDownOnEmptySpace {
+                mouseDownOnEmptySpace = false
+                beginMarqueeSelection(from: mouseDownPoint, currentPoint: point, additive: event.modifierFlags.contains(.command) || event.modifierFlags.contains(.shift))
+                return
+            }
+
             mouseDownOnEmptySpace = false
-            if !isSearchActive, let tile = pressedTile {
+            if toggleSelectOnMouseUp {
+                // Dragging an already-selected app in multi-select mode starts a Batch Drag (or single drag if 1 selected)
+                if !isSearchActive,
+                   let tile = pressedTile,
+                   case .app = tile.entry,
+                   selectedAppIDs.contains(tile.entryID) {
+                    toggleSelectOnMouseUp = false
+                    folderGlassViews[tile.entryID]?.setPressed(false)
+                    if selectedAppIDs.count >= 2 {
+                        beginBatchDrag(primaryTile: tile, at: point)
+                    } else {
+                        exitMultiSelectMode(animated: false)
+                        beginDrag(of: tile, at: point)
+                    }
+                    return
+                }
+                // Unselected tile in batch mode: keep taps clean without accidental reorder drag
+                if let tile = pressedTile {
+                    let stillInside = hitTestTile(at: point) === tile
+                    tile.setPressed(stillInside)
+                }
+                return
+            }
+
+            if !isSearchActive && !isMultiSelecting, let tile = pressedTile {
                 folderGlassViews[tile.entryID]?.setPressed(false)
                 beginDrag(of: tile, at: point)
             } else if let tile = pressedTile {
@@ -989,15 +1145,26 @@ final class LaunchpadGridView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isSystemDockDragActive else { return }
         let point = convert(event.locationInWindow, from: nil)
+
+        if isMarqueeSelecting {
+            finishMarqueeSelection()
+            pressedTile = nil
+            mouseDownOnEmptySpace = false
+            toggleSelectOnMouseUp = false
+            return
+        }
 
         if activeDrag != nil {
             finishActiveDrag(at: point)
             pressedTile = nil
             mouseDownOnEmptySpace = false
+            toggleSelectOnMouseUp = false
             return
         }
 
+        let shouldToggleSelect = toggleSelectOnMouseUp
         defer {
             if let tile = pressedTile {
                 tile.setPressed(false)
@@ -1005,14 +1172,26 @@ final class LaunchpadGridView: NSView {
             }
             pressedTile = nil
             mouseDownOnEmptySpace = false
+            toggleSelectOnMouseUp = false
         }
 
         if let tile = pressedTile {
             if hitTestTile(at: point) === tile {
+                if shouldToggleSelect, case .app(let app) = tile.entry {
+                    toggleAppSelection(appID: app.id)
+                    return
+                }
                 switch tile.entry {
                 case .app(let app):
-                    onLaunchApp?(app)
+                    if isMultiSelecting {
+                        toggleAppSelection(appID: app.id)
+                    } else {
+                        onLaunchApp?(app)
+                    }
                 case .folder(let folder):
+                    if isMultiSelecting {
+                        exitMultiSelectMode(animated: true)
+                    }
                     let rectInView = folderIconRectInView(forFolderID: folder.id) ?? CGRect(x: point.x - 44, y: point.y - 44, width: 88, height: 88)
                     onOpenFolder?(folder, rectInView)
                 }
@@ -1023,9 +1202,250 @@ final class LaunchpadGridView: NSView {
         if mouseDownOnEmptySpace {
             let distance = hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y)
             if distance <= 8 {
-                onDismissRequested?()
+                if isMultiSelecting {
+                    if !isBatchSelectionMode {
+                        // Exiting quick Command+Click selection on empty click without dismissing Launchpad
+                        exitMultiSelectMode(animated: true)
+                    }
+                } else {
+                    onDismissRequested?()
+                }
             }
         }
+    }
+
+    // MARK: - Multi-Selection & Rubber-Band Marquee
+
+    private func toggleAppSelection(appID: String) {
+        guard let tile = tileLookup[appID], !tile.entry.isFolder else { return }
+        if selectedAppIDs.contains(appID) {
+            selectedAppIDs.remove(appID)
+            tile.setMultiSelected(false, animated: true)
+        } else {
+            selectedAppIDs.insert(appID)
+            tile.setMultiSelected(true, animated: true)
+        }
+        applyBatchModeStateToAllTiles(active: isMultiSelecting)
+        onMultiSelectStateChanged?(isMultiSelecting, selectedAppIDs.count)
+    }
+
+    private func beginMarqueeSelection(from start: CGPoint, currentPoint: CGPoint, additive: Bool) {
+        isMarqueeSelecting = true
+        marqueeStartPoint = start
+        marqueePreExistingSelection = additive ? selectedAppIDs : []
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            marqueeLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            marqueeLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.72).cgColor
+        }
+        marqueeLayer.isHidden = false
+        updateMarqueeSelection(to: currentPoint)
+    }
+
+    private func updateMarqueeSelection(to currentPoint: CGPoint) {
+        let minX = min(marqueeStartPoint.x, currentPoint.x)
+        let minY = min(marqueeStartPoint.y, currentPoint.y)
+        let width = abs(currentPoint.x - marqueeStartPoint.x)
+        let height = abs(currentPoint.y - marqueeStartPoint.y)
+        let selectionRect = CGRect(x: minX, y: minY, width: width, height: height)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        marqueeLayer.frame = selectionRect
+        CATransaction.commit()
+
+        guard currentPage >= 0 && currentPage < tileLayersByPage.count,
+              let rootLayer = self.layer else { return }
+
+        var nextSelection = marqueePreExistingSelection
+        for tile in tileLayersByPage[currentPage] where !tile.isHidden && !tile.entry.isFolder {
+            let iconRectInView = rootLayer.convert(tile.iconFrameInTile, from: tile)
+            if selectionRect.intersects(iconRectInView) {
+                nextSelection.insert(tile.entryID)
+            }
+        }
+
+        let newlySelected = nextSelection.subtracting(selectedAppIDs)
+        let newlyDeselected = selectedAppIDs.subtracting(nextSelection)
+        selectedAppIDs = nextSelection
+
+        for id in newlySelected {
+            tileLookup[id]?.setMultiSelected(true, animated: true)
+        }
+        for id in newlyDeselected {
+            tileLookup[id]?.setMultiSelected(false, animated: false)
+        }
+        if !newlySelected.isEmpty || !newlyDeselected.isEmpty {
+            applyBatchModeStateToAllTiles(active: isMultiSelecting)
+            onMultiSelectStateChanged?(isMultiSelecting, selectedAppIDs.count)
+        }
+    }
+
+    private func finishMarqueeSelection() {
+        cancelMarqueeSelection()
+        onMultiSelectStateChanged?(isMultiSelecting, selectedAppIDs.count)
+    }
+
+    private func cancelMarqueeSelection() {
+        guard isMarqueeSelecting || !marqueeLayer.isHidden else { return }
+        isMarqueeSelecting = false
+        marqueePreExistingSelection.removeAll()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        marqueeLayer.isHidden = true
+        marqueeLayer.frame = .zero
+        CATransaction.commit()
+    }
+
+    // MARK: - Right-Click Context Menus
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard activeDrag == nil && !isSystemDockDragActive && !isSearchActive else { return nil }
+
+        let point = convert(event.locationInWindow, from: nil)
+        let hitTile = hitTestTile(at: point)
+
+        // 1. Right-click on a Folder -> Dissolve Folder
+        if let tile = hitTile, case .folder(let folder) = tile.entry {
+            let menu = NSMenu()
+            let dissolveItem = NSMenuItem(
+                title: "解散文件夹（提出全部应用）",
+                action: #selector(handleMenuDissolveFolder(_:)),
+                keyEquivalent: ""
+            )
+            dissolveItem.target = self
+            dissolveItem.representedObject = folder.id
+            dissolveItem.image = NSImage(systemSymbolName: "folder.badge.minus", accessibilityDescription: nil)
+            menu.addItem(dissolveItem)
+
+            menu.addItem(NSMenuItem.separator())
+            if isBatchSelectionMode {
+                let exitItem = NSMenuItem(title: "退出批量选择模式", action: #selector(handleMenuCancelSelection), keyEquivalent: "")
+                exitItem.target = self
+                menu.addItem(exitItem)
+            } else {
+                let batchItem = NSMenuItem(title: "进入批量选择模式", action: #selector(handleMenuEnterBatchMode(_:)), keyEquivalent: "")
+                batchItem.target = self
+                menu.addItem(batchItem)
+            }
+            return menu
+        }
+
+        // 2. Active multi-selection (either Command+Click selections or Batch Selection Mode)
+        if isMultiSelecting {
+            if selectedAppIDs.isEmpty, let tile = hitTile, case .app(let app) = tile.entry {
+                toggleAppSelection(appID: app.id)
+            }
+
+            let menu = NSMenu()
+            let count = selectedAppIDs.count
+            if count > 0 {
+                let groupTitle = count > 1 ? "收进新建文件夹（\(count) 个应用）" : "收进新建文件夹"
+                let groupItem = NSMenuItem(title: groupTitle, action: #selector(handleMenuGroupSelectedIntoFolder), keyEquivalent: "")
+                groupItem.target = self
+                groupItem.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil)
+                menu.addItem(groupItem)
+
+                let hideTitle = count > 1 ? "批量隐藏所选应用（\(count) 个）" : "批量隐藏所选应用"
+                let hideItem = NSMenuItem(title: hideTitle, action: #selector(handleMenuBatchHideSelected), keyEquivalent: "")
+                hideItem.target = self
+                hideItem.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
+                menu.addItem(hideItem)
+
+                menu.addItem(NSMenuItem.separator())
+            }
+
+            let cancelItem = NSMenuItem(title: "取消选择", action: #selector(handleMenuCancelSelection), keyEquivalent: "")
+            cancelItem.target = self
+            cancelItem.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            menu.addItem(cancelItem)
+            return menu
+        }
+
+        // 3. Single App right-click
+        if let tile = hitTile, case .app(let app) = tile.entry {
+            let menu = NSMenu()
+            let hideItem = NSMenuItem(title: "隐藏此应用", action: #selector(handleMenuHideSingleApp(_:)), keyEquivalent: "")
+            hideItem.target = self
+            hideItem.representedObject = app.id
+            hideItem.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
+            menu.addItem(hideItem)
+
+            menu.addItem(NSMenuItem.separator())
+
+            let batchItem = NSMenuItem(title: "进入批量选择模式", action: #selector(handleMenuEnterBatchMode(_:)), keyEquivalent: "")
+            batchItem.target = self
+            batchItem.representedObject = app.id
+            batchItem.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
+            menu.addItem(batchItem)
+            return menu
+        }
+
+        // 4. Empty space right-click
+        let menu = NSMenu()
+        let batchItem = NSMenuItem(title: "批量选择模式", action: #selector(handleMenuEnterBatchMode(_:)), keyEquivalent: "")
+        batchItem.target = self
+        batchItem.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
+        menu.addItem(batchItem)
+        return menu
+    }
+
+    @objc private func handleMenuHideSingleApp(_ sender: NSMenuItem) {
+        guard let appID = sender.representedObject as? String,
+              let tile = tileLookup[appID],
+              case .app(let app) = tile.entry else { return }
+        onHideAppsRequested?([app])
+    }
+
+    @objc private func handleMenuDissolveFolder(_ sender: NSMenuItem) {
+        guard let folderID = sender.representedObject as? String else { return }
+        guard layoutModel.dissolveFolder(withID: folderID) else { return }
+        displayedPages = layoutModel.pages
+        currentPage = min(currentPage, max(0, displayedPages.count - 1))
+        savedNormalPage = currentPage
+        syncLayersToDisplayedPages(animated: true)
+        if scrollOffsetX > maxScrollOffset {
+            animateSpring(toPage: currentPage, initialVelocity: 0)
+        }
+        onLayoutDidChange?(layoutModel)
+    }
+
+    @objc private func handleMenuEnterBatchMode(_ sender: NSMenuItem) {
+        let initialAppID = sender.representedObject as? String
+        enterBatchSelectionMode(initialAppID: initialAppID)
+    }
+
+    @objc private func handleMenuGroupSelectedIntoFolder() {
+        let ids = selectedAppIDs
+        guard !ids.isEmpty else { return }
+        exitMultiSelectMode(animated: false)
+
+        guard layoutModel.groupAppsIntoNewFolder(appIDs: ids) != nil else { return }
+        displayedPages = layoutModel.pages
+        currentPage = min(currentPage, max(0, displayedPages.count - 1))
+        savedNormalPage = currentPage
+        syncLayersToDisplayedPages(animated: true)
+        if scrollOffsetX > maxScrollOffset {
+            animateSpring(toPage: currentPage, initialVelocity: 0)
+        }
+        onLayoutDidChange?(layoutModel)
+    }
+
+    @objc private func handleMenuBatchHideSelected() {
+        let ids = selectedAppIDs
+        guard !ids.isEmpty else { return }
+        let appsToHide: [AppItem] = ids.compactMap { id in
+            if let tile = tileLookup[id], case .app(let app) = tile.entry {
+                return app
+            }
+            return nil
+        }
+        exitMultiSelectMode(animated: false)
+        guard !appsToHide.isEmpty else { return }
+        onHideAppsRequested?(appsToHide)
+    }
+
+    @objc private func handleMenuCancelSelection() {
+        exitMultiSelectMode(animated: true)
     }
 
     // MARK: - External Drag Handoff (From Expanded Folder)
@@ -1060,6 +1480,7 @@ final class LaunchpadGridView: NSView {
         let loc = layoutModel.location(ofEntryID: entry.id) ?? (currentPage, targetSlot)
         activeDrag = ActiveDrag(
             entry: entry,
+            batchApps: nil,
             floatingLayer: floating,
             grabOffset: .zero,
             placeholderPage: loc.page,
@@ -1074,7 +1495,7 @@ final class LaunchpadGridView: NSView {
     func updateExternalAppDrag(atWindowPoint windowPoint: CGPoint) {
         guard activeDrag != nil else { return }
         let viewPoint = convert(windowPoint, from: nil)
-        updateActiveDrag(at: viewPoint)
+        updateActiveDrag(at: viewPoint, event: NSApp.currentEvent)
     }
 
     func endExternalAppDrag(atWindowPoint windowPoint: CGPoint) {
@@ -1116,6 +1537,7 @@ final class LaunchpadGridView: NSView {
 
         activeDrag = ActiveDrag(
             entry: tile.entry,
+            batchApps: nil,
             floatingLayer: floating,
             grabOffset: grabOffset,
             placeholderPage: loc.page,
@@ -1125,8 +1547,222 @@ final class LaunchpadGridView: NSView {
         )
     }
 
-    private func updateActiveDrag(at viewPoint: CGPoint) {
+    private func beginBatchDrag(primaryTile: AppIconLayer, at point: CGPoint) {
+        guard let rootLayer = self.layer,
+              case .app(let primaryApp) = primaryTile.entry,
+              let primaryLoc = layoutModel.location(ofEntryID: primaryApp.id) else { return }
+
+        // Collect all selected top-level apps in their exact relative grid order
+        var orderedApps: [AppItem] = []
+        for page in layoutModel.pages {
+            for entry in page {
+                if case .app(let item) = entry, selectedAppIDs.contains(item.id) {
+                    orderedApps.append(item)
+                }
+            }
+        }
+        guard orderedApps.count >= 2 else {
+            exitMultiSelectMode(animated: false)
+            beginDrag(of: primaryTile, at: point)
+            return
+        }
+
+        primaryTile.setPressed(false)
+        pressedTile = nil
+
+        let backup = layoutModel
+        let selectedIDSet = Set(orderedApps.map(\.id))
+
+        // Pause wiggle/hollow rings while dragging the consolidated stack
+        for tile in tileLookup.values {
+            tile.stopMultiSelectAnimation()
+        }
+
+        // Compute primary tile center before mutating layout
+        let tileCenterInView = rootLayer.convert(CGPoint(x: primaryTile.bounds.midX, y: primaryTile.bounds.midY), from: primaryTile)
+        let grabOffset = CGPoint(x: tileCenterInView.x - point.x, y: tileCenterInView.y - point.y)
+
+        // Build stacked floating preview (primary icon on top + up to 3 fanned icons behind + numeric count pill)
+        let stackLayer = makeBatchFloatingStackLayer(orderedApps: orderedApps, primaryApp: primaryApp)
+        stackLayer.position = CGPoint(x: point.x + grabOffset.x, y: point.y + grabOffset.y)
+        stackLayer.zPosition = 500
+        dragOverlayView.layer?.addSublayer(stackLayer)
+
+        let liftSpring = CASpringAnimation(keyPath: "transform")
+        liftSpring.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(0.92, 0.92, 1.0))
+        liftSpring.toValue = NSValue(caTransform3D: CATransform3DMakeScale(1.06, 1.06, 1.0))
+        liftSpring.stiffness = 380
+        liftSpring.damping = 25
+        liftSpring.duration = liftSpring.settlingDuration
+        stackLayer.transform = CATransform3DMakeScale(1.06, 1.06, 1.0)
+        stackLayer.add(liftSpring, forKey: "batchDragLift")
+
+        // Remove all selected apps OTHER than primaryApp so primaryApp acts as a single invisible placeholder
+        // that smoothly parts neighbor icons and supports cross-page edge turning & folder merging.
+        let otherIDs = selectedIDSet.subtracting([primaryApp.id])
+        for p in layoutModel.pages.indices {
+            layoutModel.pages[p].removeAll { entry in
+                if case .app(let item) = entry {
+                    return otherIDs.contains(item.id)
+                }
+                return false
+            }
+        }
+        // Keep currentPage valid even if all other items on earlier pages were removed
+        let placeholderLoc = layoutModel.location(ofEntryID: primaryApp.id) ?? primaryLoc
+
+        activeDrag = ActiveDrag(
+            entry: .app(primaryApp),
+            batchApps: orderedApps,
+            floatingLayer: stackLayer,
+            grabOffset: grabOffset,
+            placeholderPage: placeholderLoc.page,
+            placeholderIndex: placeholderLoc.index,
+            isExternal: false,
+            originalLayoutBackup: backup
+        )
+
+        displayedPages = layoutModel.pages
+        syncLayersToDisplayedPages(animated: true)
+    }
+
+    private func makeBatchFloatingStackLayer(orderedApps: [AppItem], primaryApp: AppItem) -> CALayer {
+        let backingScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let iconSize = max(56.0, metrics.iconSize)
+        let containerSize = CGSize(width: iconSize + 28.0, height: iconSize + 28.0)
+
+        let container = CALayer()
+        container.actions = Self.noImplicitActions
+        container.bounds = CGRect(origin: .zero, size: containerSize)
+        container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        container.contentsScale = backingScale
+
+        // Put primaryApp on top and up to 3 other selected apps fanned behind it
+        var previewApps: [AppItem] = [primaryApp]
+        for app in orderedApps where app.id != primaryApp.id && previewApps.count < 4 {
+            previewApps.append(app)
+        }
+
+        let center = CGPoint(x: containerSize.width * 0.5, y: containerSize.height * 0.5)
+        let fanConfigs: [(dx: CGFloat, dy: CGFloat, angleDeg: CGFloat, scale: CGFloat, opacity: Float)] = [
+            (0, 0, 0, 1.0, 0.98),
+            (-7.0, -4.0, -6.5, 0.94, 0.90),
+            (7.5, -5.0, 6.0, 0.90, 0.84),
+            (-2.0, -9.0, -2.5, 0.86, 0.76)
+        ]
+
+        // Add back-to-front so index 0 (primaryApp) renders on top
+        for i in stride(from: previewApps.count - 1, through: 0, by: -1) {
+            let app = previewApps[i]
+            let cfg = fanConfigs[min(i, fanConfigs.count - 1)]
+            let layer = CALayer()
+            layer.actions = Self.noImplicitActions
+            layer.bounds = CGRect(x: 0, y: 0, width: iconSize, height: iconSize)
+            layer.position = CGPoint(x: center.x + cfg.dx, y: center.y + cfg.dy)
+            layer.contentsGravity = .resizeAspect
+            layer.contentsScale = backingScale
+            layer.minificationFilter = .trilinear
+            layer.magnificationFilter = .trilinear
+            layer.contents = iconCache.icon(for: app)
+            layer.opacity = cfg.opacity
+
+            var t = CATransform3DIdentity
+            t = CATransform3DRotate(t, cfg.angleDeg * .pi / 180.0, 0, 0, 1)
+            t = CATransform3DScale(t, cfg.scale, cfg.scale, 1.0)
+            layer.transform = t
+            container.addSublayer(layer)
+        }
+
+        // Crisp numeric count badge at top-right corner of the stack
+        let countText = "\(orderedApps.count)"
+        let badgeHeight: CGFloat = 24.0
+        let badgeWidth: CGFloat = max(24.0, CGFloat(countText.count) * 10.0 + 14.0)
+        if let badgeImg = renderBatchCountBadge(text: countText, size: CGSize(width: badgeWidth, height: badgeHeight), scale: backingScale) {
+            let badgeLayer = CALayer()
+            badgeLayer.actions = Self.noImplicitActions
+            badgeLayer.contents = badgeImg
+            badgeLayer.contentsScale = backingScale
+            badgeLayer.frame = CGRect(
+                x: center.x + iconSize * 0.5 - badgeWidth * 0.62,
+                y: center.y + iconSize * 0.5 - badgeHeight * 0.55,
+                width: badgeWidth,
+                height: badgeHeight
+            )
+            badgeLayer.zPosition = 20
+            container.addSublayer(badgeLayer)
+        }
+
+        return container
+    }
+
+    private func renderBatchCountBadge(text: String, size: CGSize, scale: CGFloat) -> CGImage? {
+        let pxW = max(24, Int(ceil(size.width * scale)))
+        let pxH = max(24, Int(ceil(size.height * scale)))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.scaleBy(x: CGFloat(pxW) / size.width, y: CGFloat(pxH) / size.height)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        let pillRect = CGRect(x: 1.5, y: 1.5, width: size.width - 3.0, height: size.height - 3.0)
+        let radius = pillRect.height * 0.5
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.setFillColor(CGColor(red: 0.0, green: 0.478, blue: 1.0, alpha: 1.0))
+        ctx.addPath(pillPath)
+        ctx.fillPath()
+
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.96))
+        ctx.setLineWidth(1.5)
+        ctx.addPath(pillPath)
+        ctx.strokePath()
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13.0, weight: .bold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attrStr.size()
+        let textRect = CGRect(
+            x: 0,
+            y: floor((size.height - textSize.height) * 0.5),
+            width: size.width,
+            height: textSize.height
+        )
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        attrStr.draw(in: textRect)
+        NSGraphicsContext.restoreGraphicsState()
+
+        return ctx.makeImage()
+    }
+
+    private func updateActiveDrag(at viewPoint: CGPoint, event: NSEvent?) {
         guard let drag = activeDrag else { return }
+
+        // Hand off to a native system file NSDraggingSession when dragging a single .app into the bottom Dock band
+        if !drag.isBatchDrag,
+           case .app(let appItem) = drag.entry,
+           let dragEvent = event,
+           dragEvent.type == .leftMouseDragged,
+           isPointInBottomDockZone(viewPoint) {
+            handoffDragToSystemDock(app: appItem, drag: drag, at: viewPoint, event: dragEvent)
+            return
+        }
 
         let floatingCenter = CGPoint(x: viewPoint.x + drag.grabOffset.x, y: viewPoint.y + drag.grabOffset.y)
         CATransaction.begin()
@@ -1161,6 +1797,66 @@ final class LaunchpadGridView: NSView {
         if let desiredIndex = reorderSlotIndexOnCurrentPage(for: floatingCenter, drag: drag) {
             movePlaceholder(toPage: currentPage, index: desiredIndex)
         }
+    }
+
+    private func isPointInBottomDockZone(_ viewPoint: CGPoint) -> Bool {
+        // Strictly bounded by screen.visibleFrame's bottom Dock height (or a narrow bottom edge strip when Dock is auto-hidden)
+        let triggerHeight: CGFloat = bottomDockHeight > 4.0 ? bottomDockHeight : 24.0
+        return viewPoint.y <= triggerHeight
+    }
+
+    private func handoffDragToSystemDock(app: AppItem, drag: ActiveDrag, at viewPoint: CGPoint, event: NSEvent) {
+        clearMergeHighlight()
+        edgeFlipTimer?.invalidate()
+        edgeFlipTimer = nil
+        edgeHoverDirection = 0
+        updateEdgeGlowVisual(direction: 0)
+        drag.floatingLayer.removeFromSuperlayer()
+        activeDrag = nil
+
+        if !drag.isExternal {
+            // Keep the app intact in its original Launchpad slot while pinning a copy/alias onto the Dock
+            layoutModel = drag.originalLayoutBackup
+            displayedPages = layoutModel.pages
+            syncLayersToDisplayedPages(animated: true)
+        } else {
+            layoutModel.pruneEmptyPages()
+            displayedPages = layoutModel.pages
+            syncLayersToDisplayedPages(animated: true)
+            onLayoutDidChange?(layoutModel)
+        }
+
+        let draggingItem = NSDraggingItem(pasteboardWriter: app.url as NSURL)
+        let iconSize = max(48.0, metrics.iconSize)
+        let dragImage: NSImage
+        if let cgImg = iconCache.icon(for: app) {
+            dragImage = NSImage(cgImage: cgImg, size: NSSize(width: iconSize, height: iconSize))
+        } else {
+            dragImage = NSWorkspace.shared.icon(forFile: app.path)
+            dragImage.size = NSSize(width: iconSize, height: iconSize)
+        }
+        let dragFrame = NSRect(
+            x: viewPoint.x - iconSize * 0.5,
+            y: viewPoint.y - iconSize * 0.5,
+            width: iconSize,
+            height: iconSize
+        )
+        draggingItem.setDraggingFrame(dragFrame, contents: dragImage)
+
+        isSystemDockDragActive = true
+        onDockDragStateChanged?(true)
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    // MARK: - NSDraggingSource
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link, .generic] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        isSystemDockDragActive = false
+        onDockDragStateChanged?(false)
     }
 
     private func activateMergeTarget(id: String) {
@@ -1287,7 +1983,7 @@ final class LaunchpadGridView: NSView {
         let floatingLayer = drag.floatingLayer
         activeDrag = nil
 
-        // Case A: Merge dragged app into target app / folder
+        // Case A: Merge dragged app (or batch of apps) into target app / folder
         if let targetID = mergeTargetID,
            case .app(let draggedApp) = drag.entry,
            let targetTile = tileLookup[targetID],
@@ -1296,15 +1992,25 @@ final class LaunchpadGridView: NSView {
             let targetCenterInView = rootLayer.convert(CGPoint(x: targetTile.bounds.midX, y: targetTile.bounds.midY), from: targetTile)
 
             _ = layoutModel.removeEntry(withID: draggedApp.id)
-            _ = layoutModel.mergeApp(draggedApp, ontoEntryID: targetID)
+            if let batchApps = drag.batchApps, batchApps.count > 1 {
+                _ = layoutModel.mergeApps(batchApps, ontoEntryID: targetID)
+            } else {
+                _ = layoutModel.mergeApp(draggedApp, ontoEntryID: targetID)
+            }
             layoutModel.pruneEmptyPages()
+
+            if drag.isBatchDrag {
+                selectedAppIDs.removeAll()
+                isBatchSelectionMode = false
+                onMultiSelectStateChanged?(false, 0)
+            }
 
             let finalPage = min(currentPage, max(0, layoutModel.pages.count - 1))
             displayedPages = layoutModel.pages
             currentPage = finalPage
             savedNormalPage = finalPage
 
-            // Animate floating icon shrinking smoothly into the target folder
+            // Animate floating icon/stack shrinking smoothly into the target folder
             CATransaction.begin()
             CATransaction.setCompletionBlock {
                 floatingLayer.removeFromSuperlayer()
@@ -1340,7 +2046,59 @@ final class LaunchpadGridView: NSView {
             return
         }
 
-        // Case B: Drop cleanly into placeholder slot
+        // Case B1: Batch Drag drop into target grid slot (insert all selected apps in original relative order)
+        if let batchApps = drag.batchApps, batchApps.count > 1 {
+            let placeholderLoc = layoutModel.location(ofEntryID: drag.entry.id) ?? (drag.placeholderPage, drag.placeholderIndex)
+            _ = layoutModel.removeEntry(withID: drag.entry.id)
+            layoutModel.insertAppsInOrder(batchApps, atPage: placeholderLoc.page, index: placeholderLoc.index)
+
+            selectedAppIDs.removeAll()
+            isBatchSelectionMode = false
+            onMultiSelectStateChanged?(false, 0)
+
+            displayedPages = layoutModel.pages
+            let anchorID = batchApps[0].id
+            let landedLoc = layoutModel.location(ofEntryID: anchorID)
+            let finalPage = landedLoc?.page ?? min(currentPage, max(0, displayedPages.count - 1))
+            currentPage = finalPage
+            savedNormalPage = finalPage
+
+            syncLayersToDisplayedPages(animated: true)
+
+            if let anchorTile = tileLookup[anchorID], let rootLayer = self.layer {
+                let destCenter = rootLayer.convert(CGPoint(x: anchorTile.bounds.midX, y: anchorTile.bounds.midY), from: anchorTile)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock {
+                    floatingLayer.removeFromSuperlayer()
+                }
+                let settlePos = CASpringAnimation(keyPath: "position")
+                settlePos.fromValue = NSValue(point: floatingLayer.position)
+                settlePos.toValue = NSValue(point: destCenter)
+                settlePos.stiffness = 320
+                settlePos.damping = 30
+                settlePos.duration = min(0.22, settlePos.settlingDuration)
+                floatingLayer.position = destCenter
+                floatingLayer.add(settlePos, forKey: "batchDropPos")
+
+                let settleFade = CABasicAnimation(keyPath: "opacity")
+                settleFade.fromValue = floatingLayer.opacity
+                settleFade.toValue = 0.0
+                settleFade.duration = 0.18
+                floatingLayer.opacity = 0.0
+                floatingLayer.add(settleFade, forKey: "batchDropFade")
+                CATransaction.commit()
+            } else {
+                floatingLayer.removeFromSuperlayer()
+            }
+
+            if abs(scrollOffsetX - CGFloat(finalPage) * pageWidth) > 1.0 {
+                animateSpring(toPage: finalPage, initialVelocity: 0)
+            }
+            onLayoutDidChange?(layoutModel)
+            return
+        }
+
+        // Case B2: Single item drop cleanly into placeholder slot
         layoutModel.pruneEmptyPages()
         displayedPages = layoutModel.pages
         let landedLoc = layoutModel.location(ofEntryID: drag.entry.id)

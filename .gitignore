@@ -13,6 +13,3 @@ dist/
 ._*
 .Spotlight-V100
 .Trashes
-
-# Local temporary design reference images
-Gemini_Generated_Image_*.jpeg

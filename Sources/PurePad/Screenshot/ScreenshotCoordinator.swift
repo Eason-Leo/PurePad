@@ -23,13 +23,8 @@ final class ScreenshotCoordinator {
         pinnedWindows.contains(where: { $0.isVisible }) || ocrWindows.contains(where: { $0.isVisible })
     }
 
-    /// True if any screenshot overlay, pinned floating image, edit toolbar, or OCR panel owns focus.
-    func ownsWindow(_ window: NSWindow?) -> Bool {
-        guard let window else { return false }
-        if overlayWindows.contains(where: { $0 === window }) { return true }
-        if pinnedWindows.contains(where: { $0 === window || $0.ownsEditToolbarWindow(window) }) { return true }
-        if ocrWindows.contains(where: { $0 === window }) { return true }
-        return false
+    func teardownActiveSession() {
+        teardownOverlays()
     }
 
     func startGlobalHotkeyListening() {
@@ -39,6 +34,7 @@ final class ScreenshotCoordinator {
     }
 
     func beginScreenshot() {
+        guard ScreenshotHotkeyManager.shared.isFeatureEnabled else { return }
         // If already in an active screenshot overlay, ignore duplicate trigger
         guard !isStartingCapture && overlayWindows.isEmpty else { return }
         isStartingCapture = true
@@ -83,6 +79,12 @@ final class ScreenshotCoordinator {
                     other.overlayView.clearSelectionFromOtherDisplay()
                 }
             }
+            win.overlayView.onCaptureModeChanged = { [weak self, weak win] newMode in
+                guard let self, let activeWin = win else { return }
+                for other in self.overlayWindows where other !== activeWin {
+                    other.overlayView.setCaptureMode(newMode)
+                }
+            }
             win.overlayView.onRequestOCR = { [weak self, weak win] image, screenRect in
                 self?.presentOCRWindow(
                     for: image,
@@ -104,7 +106,7 @@ final class ScreenshotCoordinator {
         if NSApp.isHidden {
             NSApp.unhide(nil)
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
 
         for win in overlayWindows {
             win.orderFrontRegardless()
@@ -112,6 +114,7 @@ final class ScreenshotCoordinator {
         let targetKey = primaryWindow ?? overlayWindows.first
         targetKey?.makeKeyAndOrderFront(nil)
         targetKey?.makeFirstResponder(targetKey?.overlayView)
+        targetKey?.overlayView.updateHoverForCurrentMouse()
     }
 
     private func handleFinish(_ action: ScreenshotOverlayView.FinishAction) {
@@ -129,7 +132,7 @@ final class ScreenshotCoordinator {
             ScreenshotImageIO.saveAsPNGWithPanel(cgImage: image, scale: scale)
             isShowingSaveOrAlert = false
 
-        case .pinAndCopy(let baseImage, let compositedImage, let localAnnotations, let screenRect, let scale):
+        case .pinAndCopy(let baseImage, let compositedImage, let localAnnotations, let screenRect, let scale, let initialZoom):
             // Copy Retina image to clipboard AND immediately float it at exact original screen rect
             ScreenshotImageIO.copyToPasteboard(cgImage: compositedImage, scale: scale)
             let pinWindow = PinnedImageWindow(
@@ -137,7 +140,8 @@ final class ScreenshotCoordinator {
                 compositedImage: compositedImage,
                 annotations: localAnnotations,
                 screenRect: screenRect,
-                scale: scale
+                scale: scale,
+                initialZoom: initialZoom
             )
             pinWindow.onDidClose = { [weak self] closed in
                 self?.pinnedWindows.removeAll(where: { $0 === closed })
@@ -167,7 +171,7 @@ final class ScreenshotCoordinator {
             }
         }
         ocrWindows.append(ocrWin)
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         ocrWin.orderFrontRegardless()
         ocrWin.makeKeyAndOrderFront(nil)
         ocrWin.runOCR(on: image)
